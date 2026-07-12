@@ -63,7 +63,21 @@ pub fn map_request(req: &ExportMetricsServiceRequest) -> Result<Vec<SeriesPoints
                         labels,
                     };
                     match index.get(&key.id()) {
-                        Some(&i) => out[i].points.push(point),
+                        Some(&i) => {
+                            // The same series identity arriving under two
+                            // kinds would silently store one kind's points
+                            // as the other; reject the whole request instead
+                            // (spec section 8: never partial-write).
+                            if out[i].r#type != kind {
+                                return Err(MapError::Unsupported {
+                                    metric: metric.name.clone(),
+                                    reason:
+                                        "series appears with conflicting data types in one request"
+                                            .to_owned(),
+                                });
+                            }
+                            out[i].points.push(point);
+                        }
                         None => {
                             index.insert(key.id(), out.len());
                             out.push(SeriesPoints {
@@ -318,6 +332,42 @@ mod tests {
         let err = map_request(&req).unwrap_err();
         assert!(
             matches!(err, MapError::Unsupported { ref metric, .. } if metric == "http.latency")
+        );
+    }
+
+    #[test]
+    fn conflicting_kinds_for_same_series_reject_whole_request() {
+        // One request carrying the same metric name + labels as both a gauge
+        // and a cumulative sum must be rejected, not merged under the first
+        // kind (spec section 4 scoped semantics / section 8 never-partial-write).
+        let mut req = request_with(
+            vec![kv("crossx.node.id", str_val("n1"))],
+            gauge_metric(
+                "custom.metric",
+                vec![number_point(
+                    vec![],
+                    1_000_000_000,
+                    number_data_point::Value::AsDouble(1.0),
+                )],
+            ),
+        );
+        req.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .push(sum_metric(
+                "custom.metric",
+                true,
+                AggregationTemporality::Cumulative,
+                vec![number_point(
+                    vec![],
+                    2_000_000_000,
+                    number_data_point::Value::AsDouble(100.0),
+                )],
+            ));
+
+        let err = map_request(&req).unwrap_err();
+        assert!(
+            matches!(err, MapError::Unsupported { ref metric, .. } if metric == "custom.metric"),
+            "expected kind-conflict rejection, got {err:?}"
         );
     }
 
