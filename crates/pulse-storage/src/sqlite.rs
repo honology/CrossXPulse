@@ -8,10 +8,31 @@ use std::sync::{Mutex, MutexGuard};
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType, encode_chunk};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{Agg, RangeParams, SeriesData, Storage, StorageError};
+use crate::{Agg, PurgeStats, RangeParams, RetentionPolicy, SeriesData, Storage, StorageError};
 
 /// Tail buffers seal into a chunk once they reach this many points.
 const SEAL_POINTS: usize = 240;
+
+#[derive(Clone, Copy)]
+struct RollupTier {
+    code: i64,
+    width_ms: i64,
+}
+
+const ROLLUP_TIERS: [RollupTier; 3] = [
+    RollupTier {
+        code: 1,
+        width_ms: 60_000,
+    },
+    RollupTier {
+        code: 2,
+        width_ms: 900_000,
+    },
+    RollupTier {
+        code: 3,
+        width_ms: 3_600_000,
+    },
+];
 
 /// SQLite storage engine. All SQL goes through one connection behind a
 /// mutex; tail buffers live in a second mutex-guarded map. Lock order is
@@ -33,6 +54,7 @@ impl SqliteStorage {
     /// Open (or create) the database at `path` and apply the schema.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -51,6 +73,25 @@ impl SqliteStorage {
                n_points INTEGER NOT NULL,
                data BLOB NOT NULL,
                PRIMARY KEY(series_id, start_ms)
+             );
+             CREATE TABLE IF NOT EXISTS rollups (
+               series_id INTEGER NOT NULL,
+               tier INTEGER NOT NULL,
+               start_ms INTEGER NOT NULL,
+               sum REAL NOT NULL,
+               count INTEGER NOT NULL,
+               min REAL NOT NULL,
+               max REAL NOT NULL,
+               first REAL NOT NULL,
+               last REAL NOT NULL,
+               delta_sum REAL NOT NULL,
+               PRIMARY KEY(series_id, tier, start_ms)
+             );
+             CREATE TABLE IF NOT EXISTS rollup_hwm (
+               series_id INTEGER NOT NULL,
+               tier INTEGER NOT NULL,
+               hwm_ms INTEGER NOT NULL,
+               PRIMARY KEY(series_id, tier)
              );",
         )?;
         Ok(Self {
@@ -113,16 +154,23 @@ impl Storage for SqliteStorage {
                             "dropping point older than last sealed timestamp"
                         );
                     }
-                    _ => tail.points.push(p),
+                    _ => match tail
+                        .points
+                        .binary_search_by_key(&p.ts_ms, |point| point.ts_ms)
+                    {
+                        Ok(index) => tail.points[index] = p,
+                        Err(index) => tail.points.insert(index, p),
+                    },
                 }
             }
-            tail.points.sort_unstable_by_key(|p| p.ts_ms);
+            pending.insert(id, tail);
+        }
+        for (&id, tail) in &mut pending {
             while tail.points.len() >= SEAL_POINTS {
                 insert_chunk(&tx, id, &tail.points[..SEAL_POINTS])?;
                 tail.last_sealed_ms = Some(tail.points[SEAL_POINTS - 1].ts_ms);
                 tail.points.drain(..SEAL_POINTS);
             }
-            pending.insert(id, tail);
         }
 
         tx.commit()?;
@@ -139,26 +187,15 @@ impl Storage for SqliteStorage {
 
         let mut out = Vec::new();
         for (id, key, kind) in resolve_series(&conn, &q.metric, &q.label_matchers)? {
-            let mut points = read_chunk_points(&conn, id, q.start_ms, q.end_ms)?;
-            if let Some(tail) = tails.get(&id) {
-                // Tail points are always newer than sealed chunks, so
-                // appending preserves ascending order.
-                points.extend(tail.points.iter().copied());
+            if q.agg == Agg::Rate && kind != SeriesType::CumulativeSum {
+                return Err(StorageError::InvalidParams(
+                    "rate aggregation is only valid for cumulative sum series".into(),
+                ));
             }
-            // Rate deltas span bucket boundaries, so the first in-window
-            // sample needs the last sample before the window as its pair.
-            // Loaded points cover straddling chunks and the tail; when none
-            // precede the window the seed lives in an older sealed chunk.
-            let seed = if q.agg == Agg::Rate {
-                match points.iter().rev().find(|p| p.ts_ms < q.start_ms) {
-                    Some(p) => Some(*p),
-                    None => read_last_point_before(&conn, id, q.start_ms)?,
-                }
-            } else {
-                None
+            let aggregated = match select_rollup_tier(q) {
+                Some(tier) => query_hybrid(&conn, &tails, id, q, kind, tier)?,
+                None => query_raw(&conn, &tails, id, q, kind)?,
             };
-            points.retain(|p| p.ts_ms >= q.start_ms && p.ts_ms < q.end_ms);
-            let aggregated = aggregate(&points, seed, q, kind)?;
             if !aggregated.is_empty() {
                 out.push(SeriesData {
                     key,
@@ -202,6 +239,65 @@ impl Storage for SqliteStorage {
         Ok(out)
     }
 
+    fn materialize_rollups(&self, now_ms: i64) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let series = {
+            let mut stmt = tx.prepare("SELECT id, kind FROM series ORDER BY id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?))
+            })?;
+            let mut series = Vec::new();
+            for row in rows {
+                let (id, kind) = row?;
+                series.push((id, kind_from_code(kind)?));
+            }
+            series
+        };
+
+        for (id, kind) in series {
+            let Some(last_sealed_ms) = query_last_sealed(&tx, id)? else {
+                continue;
+            };
+            let cutoff_ms = now_ms.min(last_sealed_ms);
+            for tier in ROLLUP_TIERS {
+                materialize_series_tier(&tx, id, kind, tier, cutoff_ms)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn purge(&self, now_ms: i64, policy: &RetentionPolicy) -> Result<PurgeStats, StorageError> {
+        validate_retention_policy(policy)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let raw_chunks = tx.execute(
+            "DELETE FROM chunks WHERE end_ms < ?1",
+            [now_ms.saturating_sub(policy.raw_ttl_ms)],
+        )? as u64;
+        let tier1_rollups = purge_rollup_tier(&tx, now_ms, 0, policy.tier1_ttl_ms)?;
+        let tier2_rollups = purge_rollup_tier(&tx, now_ms, 1, policy.tier2_ttl_ms)?;
+        let tier3_rollups = purge_rollup_tier(&tx, now_ms, 2, policy.tier3_ttl_ms)?;
+        let log_chunks = if table_exists(&tx, "log_chunks")? {
+            tx.execute(
+                "DELETE FROM log_chunks WHERE end_ms < ?1",
+                [now_ms.saturating_sub(policy.logs_ttl_ms)],
+            )? as u64
+        } else {
+            0
+        };
+        tx.commit()?;
+        conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        Ok(PurgeStats {
+            raw_chunks,
+            tier1_rollups,
+            tier2_rollups,
+            tier3_rollups,
+            log_chunks,
+        })
+    }
+
     fn flush(&self) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let mut tails = self.lock_tails()?;
@@ -225,6 +321,365 @@ impl Storage for SqliteStorage {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct RollupRow {
+    start_ms: i64,
+    sum: f64,
+    count: i64,
+    min: f64,
+    max: f64,
+    first: f64,
+    last: f64,
+    delta_sum: f64,
+}
+
+struct RollupBucket {
+    index: i64,
+    sum: f64,
+    count: i64,
+    min: f64,
+    max: f64,
+    delta_sum: f64,
+    has_delta: bool,
+}
+
+fn select_rollup_tier(q: &RangeParams) -> Option<RollupTier> {
+    ROLLUP_TIERS.iter().rev().copied().find(|tier| {
+        q.step_ms >= 2 * tier.width_ms
+            && q.start_ms.rem_euclid(tier.width_ms) == 0
+            && q.step_ms.rem_euclid(tier.width_ms) == 0
+    })
+}
+
+fn query_hybrid(
+    conn: &Connection,
+    tails: &HashMap<u64, TailState>,
+    id: u64,
+    q: &RangeParams,
+    kind: SeriesType,
+    tier: RollupTier,
+) -> Result<Vec<Point>, StorageError> {
+    let hwm_ms: Option<i64> = conn
+        .query_row(
+            "SELECT hwm_ms FROM rollup_hwm WHERE series_id = ?1 AND tier = ?2",
+            params![id as i64, tier.code],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(hwm_ms) = hwm_ms else {
+        return query_raw(conn, tails, id, q, kind);
+    };
+    let covered_limit = hwm_ms.min(q.end_ms);
+    if covered_limit <= q.start_ms {
+        return query_raw(conn, tails, id, q, kind);
+    }
+    let rollup_end = q.start_ms + (covered_limit - q.start_ms).div_euclid(q.step_ms) * q.step_ms;
+    if rollup_end <= q.start_ms {
+        return query_raw(conn, tails, id, q, kind);
+    }
+
+    let mut points = query_rollups(conn, id, q, tier, rollup_end)?;
+    if rollup_end < q.end_ms {
+        let raw_query = RangeParams {
+            metric: q.metric.clone(),
+            label_matchers: q.label_matchers.clone(),
+            start_ms: rollup_end,
+            end_ms: q.end_ms,
+            step_ms: q.step_ms,
+            agg: q.agg,
+        };
+        points.extend(query_raw(conn, tails, id, &raw_query, kind)?);
+    }
+    Ok(points)
+}
+
+fn query_rollups(
+    conn: &Connection,
+    id: u64,
+    q: &RangeParams,
+    tier: RollupTier,
+    end_ms: i64,
+) -> Result<Vec<Point>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT start_ms, sum, count, min, max, first, last, delta_sum
+         FROM rollups
+         WHERE series_id = ?1 AND tier = ?2 AND start_ms >= ?3 AND start_ms < ?4
+         ORDER BY start_ms",
+    )?;
+    let rows = stmt.query_map(params![id as i64, tier.code, q.start_ms, end_ms], |row| {
+        Ok(RollupRow {
+            start_ms: row.get(0)?,
+            sum: row.get(1)?,
+            count: row.get(2)?,
+            min: row.get(3)?,
+            max: row.get(4)?,
+            first: row.get(5)?,
+            last: row.get(6)?,
+            delta_sum: row.get(7)?,
+        })
+    })?;
+    let mut rollups = Vec::new();
+    for row in rows {
+        rollups.push(row?);
+    }
+
+    let mut previous = if q.agg == Agg::Rate {
+        read_previous_rollup_last(conn, id, tier.code, q.start_ms)?
+            .or(read_last_point_before(conn, id, q.start_ms)?.map(|point| point.value))
+    } else {
+        None
+    };
+    let mut buckets: Vec<RollupBucket> = Vec::new();
+    for row in rollups {
+        let index = (row.start_ms - q.start_ms).div_euclid(q.step_ms);
+        if buckets.last().is_none_or(|bucket| bucket.index != index) {
+            buckets.push(RollupBucket {
+                index,
+                sum: 0.0,
+                count: 0,
+                min: f64::INFINITY,
+                max: f64::NEG_INFINITY,
+                delta_sum: 0.0,
+                has_delta: false,
+            });
+        }
+        let Some(bucket) = buckets.last_mut() else {
+            continue;
+        };
+        bucket.sum += row.sum;
+        bucket.count += row.count;
+        bucket.min = bucket.min.min(row.min);
+        bucket.max = bucket.max.max(row.max);
+        if q.agg == Agg::Rate {
+            bucket.delta_sum += row.delta_sum;
+            bucket.has_delta |= row.count >= 2;
+            if let Some(previous) = previous {
+                let boundary_delta = row.first - previous;
+                bucket.delta_sum += if boundary_delta >= 0.0 {
+                    boundary_delta
+                } else {
+                    row.first
+                };
+                bucket.has_delta = true;
+            }
+            previous = Some(row.last);
+        }
+    }
+
+    let step_secs = q.step_ms as f64 / 1_000.0;
+    Ok(buckets
+        .into_iter()
+        .filter_map(|bucket| {
+            let value = match q.agg {
+                Agg::Avg => Some(bucket.sum / bucket.count as f64),
+                Agg::Min => Some(bucket.min),
+                Agg::Max => Some(bucket.max),
+                Agg::Sum => Some(bucket.sum),
+                Agg::Rate if bucket.has_delta => Some(bucket.delta_sum / step_secs),
+                Agg::Rate | Agg::Raw => None,
+            }?;
+            Some(Point {
+                ts_ms: q.start_ms + bucket.index * q.step_ms,
+                value,
+            })
+        })
+        .collect())
+}
+
+fn query_raw(
+    conn: &Connection,
+    tails: &HashMap<u64, TailState>,
+    id: u64,
+    q: &RangeParams,
+    kind: SeriesType,
+) -> Result<Vec<Point>, StorageError> {
+    let mut points = read_chunk_points(conn, id, q.start_ms, q.end_ms)?;
+    if let Some(tail) = tails.get(&id) {
+        points.extend(tail.points.iter().copied());
+    }
+    let seed = if q.agg == Agg::Rate {
+        match points.iter().rev().find(|point| point.ts_ms < q.start_ms) {
+            Some(point) => Some(*point),
+            None => read_last_point_before(conn, id, q.start_ms)?,
+        }
+    } else {
+        None
+    };
+    points.retain(|point| point.ts_ms >= q.start_ms && point.ts_ms < q.end_ms);
+    aggregate(&points, seed, q, kind)
+}
+
+fn read_previous_rollup_last(
+    conn: &Connection,
+    id: u64,
+    tier: i64,
+    start_ms: i64,
+) -> Result<Option<f64>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT last FROM rollups
+             WHERE series_id = ?1 AND tier = ?2 AND start_ms < ?3
+             ORDER BY start_ms DESC LIMIT 1",
+            params![id as i64, tier, start_ms],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn materialize_series_tier(
+    tx: &Transaction<'_>,
+    id: u64,
+    kind: SeriesType,
+    tier: RollupTier,
+    cutoff_ms: i64,
+) -> Result<(), StorageError> {
+    let hwm_ms: Option<i64> = tx
+        .query_row(
+            "SELECT hwm_ms FROM rollup_hwm WHERE series_id = ?1 AND tier = ?2",
+            params![id as i64, tier.code],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let start_ms = match hwm_ms {
+        Some(hwm_ms) => hwm_ms,
+        None => {
+            let first_ms: Option<i64> = tx.query_row(
+                "SELECT MIN(start_ms) FROM chunks WHERE series_id = ?1",
+                [id as i64],
+                |row| row.get(0),
+            )?;
+            let Some(first_ms) = first_ms else {
+                return Ok(());
+            };
+            first_ms.div_euclid(tier.width_ms) * tier.width_ms
+        }
+    };
+    let end_ms = cutoff_ms.div_euclid(tier.width_ms) * tier.width_ms;
+    if end_ms <= start_ms {
+        return Ok(());
+    }
+
+    let points = read_chunk_points(tx, id, start_ms, end_ms)?;
+    let mut bucket_start = start_ms;
+    let mut point_offset = 0;
+    while bucket_start < end_ms {
+        let bucket_end = bucket_start + tier.width_ms;
+        while point_offset < points.len() && points[point_offset].ts_ms < bucket_start {
+            point_offset += 1;
+        }
+        let bucket_len = points[point_offset..].partition_point(|point| point.ts_ms < bucket_end);
+        let bucket = &points[point_offset..point_offset + bucket_len];
+        if let Some(row) = summarize_rollup(bucket_start, bucket, kind) {
+            tx.execute(
+                "INSERT INTO rollups
+                   (series_id, tier, start_ms, sum, count, min, max, first, last, delta_sum)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(series_id, tier, start_ms) DO UPDATE SET
+                   sum = excluded.sum, count = excluded.count, min = excluded.min,
+                   max = excluded.max, first = excluded.first, last = excluded.last,
+                   delta_sum = excluded.delta_sum",
+                params![
+                    id as i64,
+                    tier.code,
+                    row.start_ms,
+                    row.sum,
+                    row.count,
+                    row.min,
+                    row.max,
+                    row.first,
+                    row.last,
+                    row.delta_sum,
+                ],
+            )?;
+        }
+        point_offset += bucket_len;
+        bucket_start = bucket_end;
+    }
+    tx.execute(
+        "INSERT INTO rollup_hwm (series_id, tier, hwm_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(series_id, tier) DO UPDATE SET hwm_ms = excluded.hwm_ms",
+        params![id as i64, tier.code, end_ms],
+    )?;
+    Ok(())
+}
+
+fn summarize_rollup(start_ms: i64, points: &[Point], kind: SeriesType) -> Option<RollupRow> {
+    let first = points.first()?;
+    let last = points.last()?;
+    let sum = points.iter().map(|point| point.value).sum();
+    let min = points
+        .iter()
+        .map(|point| point.value)
+        .fold(f64::INFINITY, f64::min);
+    let max = points
+        .iter()
+        .map(|point| point.value)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let delta_sum = if kind == SeriesType::CumulativeSum {
+        points
+            .windows(2)
+            .map(|pair| {
+                let delta = pair[1].value - pair[0].value;
+                if delta >= 0.0 { delta } else { pair[1].value }
+            })
+            .sum()
+    } else {
+        0.0
+    };
+    Some(RollupRow {
+        start_ms,
+        sum,
+        count: points.len() as i64,
+        min,
+        max,
+        first: first.value,
+        last: last.value,
+        delta_sum,
+    })
+}
+
+fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), StorageError> {
+    if [
+        policy.raw_ttl_ms,
+        policy.tier1_ttl_ms,
+        policy.tier2_ttl_ms,
+        policy.tier3_ttl_ms,
+        policy.logs_ttl_ms,
+    ]
+    .into_iter()
+    .any(|ttl| ttl < 0)
+    {
+        return Err(StorageError::InvalidParams(
+            "retention durations must be >= 0".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn purge_rollup_tier(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    tier_index: usize,
+    ttl_ms: i64,
+) -> Result<u64, StorageError> {
+    let tier = ROLLUP_TIERS[tier_index];
+    Ok(tx.execute(
+        "DELETE FROM rollups WHERE tier = ?1 AND start_ms + ?2 <= ?3",
+        params![tier.code, tier.width_ms, now_ms.saturating_sub(ttl_ms)],
+    )? as u64)
+}
+
+fn table_exists(tx: &Transaction<'_>, table: &str) -> Result<bool, StorageError> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 fn ensure_series(

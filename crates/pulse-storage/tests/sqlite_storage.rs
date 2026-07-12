@@ -2,7 +2,7 @@
 //! for tail/chunk merging, bucket aggregation, and rate semantics.
 
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType};
-use pulse_storage::{Agg, RangeParams, SqliteStorage, Storage, StorageError};
+use pulse_storage::{Agg, RangeParams, RetentionPolicy, SqliteStorage, Storage, StorageError};
 
 fn key(node: &str, metric: &str) -> SeriesKey {
     let mut labels = Labels::new();
@@ -50,6 +50,52 @@ fn open_tmp() -> (tempfile::TempDir, SqliteStorage) {
     let dir = tempfile::tempdir().unwrap();
     let storage = SqliteStorage::open(&dir.path().join("pulse.sqlite")).unwrap();
     (dir, storage)
+}
+
+fn generated_gauge(seed: u64, end_ms: i64) -> Vec<(i64, f64)> {
+    let mut state = seed;
+    (0..=end_ms / 5_000)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (i * 5_000, ((state >> 32) % 10_000) as f64 / 100.0)
+        })
+        .collect()
+}
+
+fn generated_counter(seed: u64, end_ms: i64) -> Vec<(i64, f64)> {
+    let mut state = seed;
+    let mut value = 0.0;
+    (0..=end_ms / 5_000)
+        .map(|i| {
+            state = state
+                .wrapping_mul(2_862_933_555_777_941_757)
+                .wrapping_add(3_037_000_493);
+            if state.is_multiple_of(29) {
+                value = ((state >> 24) % 20) as f64;
+            } else {
+                value += ((state >> 32) % 50 + 1) as f64;
+            }
+            (i * 5_000, value)
+        })
+        .collect()
+}
+
+fn assert_points_close(actual: &[Point], expected: &[Point]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "actual={actual:?} expected={expected:?}"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.ts_ms, expected.ts_ms);
+        let tolerance = 1e-9 * expected.value.abs().max(1.0);
+        assert!(
+            (actual.value - expected.value).abs() <= tolerance,
+            "actual={actual:?} expected={expected:?} tolerance={tolerance}"
+        );
+    }
 }
 
 #[test]
@@ -322,4 +368,182 @@ fn out_of_order_within_batch_sorted() {
         .unwrap();
     let ts: Vec<i64> = frames[0].points.iter().map(|p| p.ts_ms).collect();
     assert_eq!(ts, vec![0, 5_000, 10_000]);
+}
+
+#[test]
+fn rollup_answer_equals_raw_for_seeded_gauges_and_counters_with_resets() {
+    const END_MS: i64 = 3_600_000;
+    const STEP_MS: i64 = 300_000;
+
+    for seed in [1, 7, 42, 0x5eed] {
+        for (metric, kind, points, aggs) in [
+            (
+                "gauge",
+                SeriesType::Gauge,
+                generated_gauge(seed, END_MS),
+                vec![Agg::Avg, Agg::Min, Agg::Max, Agg::Sum],
+            ),
+            (
+                "counter",
+                SeriesType::CumulativeSum,
+                generated_counter(seed, END_MS),
+                vec![Agg::Rate],
+            ),
+        ] {
+            let (_raw_dir, raw) = open_tmp();
+            let (_rollup_dir, rolled) = open_tmp();
+            write_series(&raw, "n1", metric, kind, &points);
+            write_series(&rolled, "n1", metric, kind, &points);
+            raw.flush().unwrap();
+            rolled.flush().unwrap();
+            rolled.materialize_rollups(END_MS).unwrap();
+
+            for agg in aggs {
+                let query = params(metric, "n1", 0, END_MS, STEP_MS, agg);
+                let raw_frames = raw.range_query(&query).unwrap();
+                let rolled_frames = rolled.range_query(&query).unwrap();
+                assert_eq!(raw_frames.len(), 1);
+                assert_eq!(rolled_frames.len(), 1);
+                assert_points_close(&rolled_frames[0].points, &raw_frames[0].points);
+            }
+        }
+    }
+}
+
+#[test]
+fn materialize_rollups_is_idempotent_via_high_water_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pulse.sqlite");
+    let storage = SqliteStorage::open(&path).unwrap();
+    let points = generated_gauge(11, 600_000);
+    write_series(&storage, "n1", "m", SeriesType::Gauge, &points);
+    storage.flush().unwrap();
+
+    storage.materialize_rollups(600_000).unwrap();
+    let before: (i64, f64) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(sum), 0.0) FROM rollups",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    storage.materialize_rollups(600_000).unwrap();
+    let after: (i64, f64) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(sum), 0.0) FROM rollups",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(after, before);
+}
+
+#[test]
+fn hybrid_rollup_and_raw_rate_preserves_boundary_delta() {
+    let (_dir, storage) = open_tmp();
+    write_series(
+        &storage,
+        "n1",
+        "counter",
+        SeriesType::CumulativeSum,
+        &[(0, 10.0), (60_000, 20.0), (120_000, 30.0)],
+    );
+    storage.flush().unwrap();
+    storage.materialize_rollups(120_000).unwrap();
+    write_series(
+        &storage,
+        "n1",
+        "counter",
+        SeriesType::CumulativeSum,
+        &[(180_000, 50.0), (240_000, 80.0)],
+    );
+
+    let frames = storage
+        .range_query(&params("counter", "n1", 0, 300_000, 120_000, Agg::Rate))
+        .unwrap();
+
+    assert_points_close(
+        &frames[0].points,
+        &[
+            Point {
+                ts_ms: 0,
+                value: 10.0 / 120.0,
+            },
+            Point {
+                ts_ms: 120_000,
+                value: 30.0 / 120.0,
+            },
+            Point {
+                ts_ms: 240_000,
+                value: 30.0 / 120.0,
+            },
+        ],
+    );
+}
+
+#[test]
+fn purge_deletes_expired_raw_and_each_rollup_tier_but_keeps_newer_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pulse.sqlite");
+    let storage = SqliteStorage::open(&path).unwrap();
+    let points = generated_gauge(19, 14_400_000);
+    write_series(&storage, "n1", "m", SeriesType::Gauge, &points);
+    storage.flush().unwrap();
+    storage.materialize_rollups(14_400_000).unwrap();
+
+    let policy = RetentionPolicy {
+        raw_ttl_ms: 7_200_000,
+        tier1_ttl_ms: 10_800_000,
+        tier2_ttl_ms: 7_200_000,
+        tier3_ttl_ms: 3_600_000,
+        logs_ttl_ms: 86_400_000,
+    };
+    let stats = storage.purge(14_400_000, &policy).unwrap();
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let expired: i64 = conn
+        .query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM chunks WHERE end_ms < 7200000) +
+               (SELECT COUNT(*) FROM rollups WHERE tier = 1 AND start_ms + 60000 <= 3600000) +
+               (SELECT COUNT(*) FROM rollups WHERE tier = 2 AND start_ms + 900000 <= 7200000) +
+               (SELECT COUNT(*) FROM rollups WHERE tier = 3 AND start_ms + 3600000 <= 10800000)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let retained: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .unwrap();
+
+    assert_eq!(expired, 0);
+    assert!(retained > 0);
+    assert!(stats.raw_chunks > 0);
+    assert!(stats.tier1_rollups > 0);
+    assert!(stats.tier2_rollups > 0);
+    assert!(stats.tier3_rollups > 0);
+}
+
+#[test]
+fn tail_same_timestamp_dedup_keeps_last_written_value() {
+    let (_dir, storage) = open_tmp();
+    write_series(&storage, "n1", "m", SeriesType::Gauge, &[(1_000, 1.0)]);
+    write_series(&storage, "n1", "m", SeriesType::Gauge, &[(1_000, 2.0)]);
+
+    let frames = storage
+        .range_query(&params("m", "n1", 0, 2_000, 0, Agg::Raw))
+        .unwrap();
+
+    assert_eq!(
+        frames[0].points,
+        vec![Point {
+            ts_ms: 1_000,
+            value: 2.0,
+        }]
+    );
 }

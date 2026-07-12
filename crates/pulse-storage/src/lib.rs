@@ -40,6 +40,26 @@ pub struct SeriesData {
     pub points: Vec<Point>,
 }
 
+/// Retention durations for raw chunks, rollup tiers, and log chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub raw_ttl_ms: i64,
+    pub tier1_ttl_ms: i64,
+    pub tier2_ttl_ms: i64,
+    pub tier3_ttl_ms: i64,
+    pub logs_ttl_ms: i64,
+}
+
+/// Rows removed by one retention pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeStats {
+    pub raw_chunks: u64,
+    pub tier1_rollups: u64,
+    pub tier2_rollups: u64,
+    pub tier3_rollups: u64,
+    pub log_chunks: u64,
+}
+
 /// Errors from the storage engine.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -65,6 +85,10 @@ pub trait Storage: Send + Sync + 'static {
         &self,
         matchers: &Labels,
     ) -> Result<Vec<(SeriesKey, SeriesType)>, StorageError>;
+    /// Materialize all complete sealed-data buckets into every rollup tier.
+    fn materialize_rollups(&self, now_ms: i64) -> Result<(), StorageError>;
+    /// Delete rows older than their configured retention durations.
+    fn purge(&self, now_ms: i64, policy: &RetentionPolicy) -> Result<PurgeStats, StorageError>;
     /// Seal all tail buffers to chunks.
     fn flush(&self) -> Result<(), StorageError>;
 }
