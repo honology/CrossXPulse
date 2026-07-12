@@ -15,6 +15,33 @@ pub const DEFAULT_RETENTION_TIER_1M: &str = "30d";
 pub const DEFAULT_RETENTION_TIER_15M: &str = "90d";
 pub const DEFAULT_RETENTION_TIER_1H: &str = "365d";
 pub const DEFAULT_RETENTION_LOGS: &str = "14d";
+pub const DEFAULT_RELAY_TELEMETRY_PORT: u16 = 4317;
+
+/// Collector-side relay dial configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayConfig {
+    pub enabled: bool,
+    pub addr: String,
+    pub root_cert: PathBuf,
+    pub key_file: PathBuf,
+    pub principal: String,
+    pub targets: Vec<String>,
+    pub telemetry_port: u16,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            addr: String::new(),
+            root_cert: PathBuf::new(),
+            key_file: PathBuf::new(),
+            principal: String::new(),
+            targets: Vec::new(),
+            telemetry_port: DEFAULT_RELAY_TELEMETRY_PORT,
+        }
+    }
+}
 
 /// Fully resolved collector configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +52,7 @@ pub struct CollectorConfig {
     pub data_dir: PathBuf,
     pub auth_token: Option<String>,
     pub retention: RetentionPolicy,
+    pub relay: RelayConfig,
 }
 
 /// CLI flag overrides (highest precedence).
@@ -46,6 +74,7 @@ struct PartialConfig {
     data_dir: Option<PathBuf>,
     auth_token: Option<String>,
     retention: Option<PartialRetention>,
+    relay: Option<PartialRelay>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -55,6 +84,17 @@ struct PartialRetention {
     tier_15m: Option<String>,
     tier_1h: Option<String>,
     logs: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialRelay {
+    enabled: Option<bool>,
+    addr: Option<String>,
+    root_cert: Option<PathBuf>,
+    key_file: Option<PathBuf>,
+    principal: Option<String>,
+    targets: Option<Vec<String>>,
+    telemetry_port: Option<u16>,
 }
 
 /// Resolve the effective config from layered sources. `env_lookup` is
@@ -74,6 +114,7 @@ pub fn resolve(
             .unwrap_or_else(|| default.to_owned())
     };
     let retention = file.retention.unwrap_or_default();
+    let relay = file.relay.unwrap_or_default();
     let retention_value = |env_key: &str, toml_value: Option<String>, default: &str| {
         env_lookup(env_key)
             .or(toml_value)
@@ -148,7 +189,56 @@ pub fn resolve(
                 ),
             )?,
         },
+        relay: RelayConfig {
+            enabled: env_lookup("PULSE_RELAY_ENABLED")
+                .map(|value| parse_bool("relay.enabled", &value))
+                .transpose()?
+                .or(relay.enabled)
+                .unwrap_or(false),
+            addr: env_lookup("PULSE_RELAY_ADDR")
+                .or(relay.addr)
+                .unwrap_or_default(),
+            root_cert: env_lookup("PULSE_RELAY_ROOT_CERT")
+                .map(PathBuf::from)
+                .or(relay.root_cert)
+                .unwrap_or_default(),
+            key_file: env_lookup("PULSE_RELAY_KEY_FILE")
+                .map(PathBuf::from)
+                .or(relay.key_file)
+                .unwrap_or_default(),
+            principal: env_lookup("PULSE_RELAY_PRINCIPAL")
+                .or(relay.principal)
+                .unwrap_or_default(),
+            targets: env_lookup("PULSE_RELAY_TARGETS")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|target| !target.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .or(relay.targets)
+                .unwrap_or_default(),
+            telemetry_port: env_lookup("PULSE_RELAY_TELEMETRY_PORT")
+                .map(|value| parse_u16("relay.telemetry_port", &value))
+                .transpose()?
+                .or(relay.telemetry_port)
+                .unwrap_or(DEFAULT_RELAY_TELEMETRY_PORT),
+        },
     })
+}
+
+fn parse_bool(name: &str, value: &str) -> anyhow::Result<bool> {
+    value
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid boolean for {name}: {value}: {error}"))
+}
+
+fn parse_u16(name: &str, value: &str) -> anyhow::Result<u16> {
+    value
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid integer for {name}: {value}: {error}"))
 }
 
 fn parse_duration_ms(name: &str, value: &str) -> anyhow::Result<i64> {
@@ -210,6 +300,7 @@ mod tests {
         assert_eq!(cfg.retention.tier2_ttl_ms, 90 * 24 * 60 * 60 * 1_000);
         assert_eq!(cfg.retention.tier3_ttl_ms, 365 * 24 * 60 * 60 * 1_000);
         assert_eq!(cfg.retention.logs_ttl_ms, 14 * 24 * 60 * 60 * 1_000);
+        assert_eq!(cfg.relay, RelayConfig::default());
     }
 
     #[test]
@@ -304,6 +395,40 @@ mod tests {
                 tier2_ttl_ms: 10_800_000,
                 tier3_ttl_ms: 14_400_000,
                 logs_ttl_ms: 18_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn relay_toml_parses_collector_dial_configuration() {
+        let cfg = resolve(
+            Some(
+                r#"
+                [relay]
+                enabled = true
+                addr = "relay.example.com:8443"
+                root_cert = "keys/relay-cert.pem"
+                key_file = "keys/desktop.ed25519"
+                principal = "desktop-prod"
+                targets = ["node-a", "node-b"]
+                telemetry_port = 5317
+                "#,
+            ),
+            &no_env,
+            &CliOverrides::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.relay,
+            RelayConfig {
+                enabled: true,
+                addr: "relay.example.com:8443".to_owned(),
+                root_cert: PathBuf::from("keys/relay-cert.pem"),
+                key_file: PathBuf::from("keys/desktop.ed25519"),
+                principal: "desktop-prod".to_owned(),
+                targets: vec!["node-a".to_owned(), "node-b".to_owned()],
+                telemetry_port: 5317,
             }
         );
     }

@@ -1,7 +1,7 @@
 //! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and a
 //! debug range-query client (`query`).
 
-use pulse_collector::{auth, config};
+use pulse_collector::{auth, config, relay_ingest};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,9 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
-use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsServiceServer;
-use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
-use pulse_ingest::{OtlpLogsService, OtlpMetricsService};
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
 use pulse_proto::pulse::v1::{Aggregation, RangeQueryRequest};
@@ -169,31 +166,23 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     let maintenance = pulse_collector::serve::spawn_maintenance(
         Arc::clone(&storage),
         cfg.retention.clone(),
-        shutdown_rx,
+        shutdown_rx.clone(),
     );
 
-    let otlp_server = tonic::transport::Server::builder()
-        .add_service(InterceptedService::new(
-            MetricsServiceServer::new(OtlpMetricsService {
-                storage: Arc::clone(&storage),
-            }),
-            auth.clone(),
-        ))
-        .add_service(InterceptedService::new(
-            LogsServiceServer::new(OtlpLogsService {
-                storage: Arc::clone(&storage),
-            }),
-            auth.clone(),
-        ))
-        .serve_with_incoming_shutdown(TcpListenerStream::new(otlp_listener), async move {
+    let otlp_server = relay_ingest::serve_otlp_incoming(
+        Arc::clone(&storage),
+        auth.clone(),
+        TcpListenerStream::new(otlp_listener),
+        async move {
             let _ = otlp_shutdown.changed().await;
-        });
+        },
+    );
     let query_server = tonic::transport::Server::builder()
         .add_service(InterceptedService::new(
             PulseQueryServer::new(PulseQueryService {
                 storage: Arc::clone(&storage),
             }),
-            auth,
+            auth.clone(),
         ))
         .serve_with_incoming_shutdown(TcpListenerStream::new(query_listener), async move {
             let _ = query_shutdown.changed().await;
@@ -221,8 +210,21 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
         http_bind = %cfg.http_bind,
         "pulse-collector ready"
     );
+    let relay_enabled = cfg.relay.enabled;
+    let relay_server =
+        relay_ingest::run(cfg.relay, Arc::clone(&storage), auth, shutdown_rx.clone());
     let serve_result = pulse_collector::serve::join_servers_and_flush(
-        async { otlp_server.await.context("OTLP server failed") },
+        async {
+            if relay_enabled {
+                tokio::try_join!(
+                    async { otlp_server.await.context("OTLP server failed") },
+                    relay_server
+                )?;
+                Ok(())
+            } else {
+                otlp_server.await.context("OTLP server failed")
+            }
+        },
         async { query_server.await.context("query server failed") },
         async { http_server.await.context("HTTP server failed") },
         storage.as_ref(),
