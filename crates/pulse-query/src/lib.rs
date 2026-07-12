@@ -1,5 +1,8 @@
 //! PulseQuery gRPC service: translates the `pulse.v1` API onto the storage
-//! trait (the query contract CrossXClient consumes).
+//! trait (the query contract CrossXClient consumes). Also hosts the scoped
+//! PromQL executor ([`promql`]) behind the Prometheus HTTP API.
+
+pub mod promql;
 
 use std::sync::Arc;
 

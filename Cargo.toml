@@ -6,6 +6,7 @@ members = [
     "crates/pulse-proto",
     "crates/pulse-ingest",
     "crates/pulse-query",
+    "crates/pulse-http",
     "crates/pulse-collector",
 ]
 
@@ -21,6 +22,7 @@ pulse-storage = { path = "crates/pulse-storage" }
 pulse-proto = { path = "crates/pulse-proto" }
 pulse-ingest = { path = "crates/pulse-ingest" }
 pulse-query = { path = "crates/pulse-query" }
+pulse-http = { path = "crates/pulse-http" }
 thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,3 +37,6 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 zstd = "0.13"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tempfile = "3"
+promql-parser = "0.10"
+axum = "0.8"
+snap = "1"
