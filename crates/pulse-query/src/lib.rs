@@ -6,8 +6,8 @@ use std::sync::Arc;
 use pulse_model::{Labels, SeriesType};
 use pulse_proto::pulse::v1::pulse_query_server::PulseQuery;
 use pulse_proto::pulse::v1::{
-    Aggregation, ListSeriesRequest, ListSeriesResponse, RangeQueryRequest, RangeQueryResponse,
-    Sample, SeriesFrame, SeriesInfo,
+    Aggregation, ListSeriesRequest, ListSeriesResponse, LogQueryRequest, LogQueryResponse,
+    LogRecord, RangeQueryRequest, RangeQueryResponse, Sample, SeriesFrame, SeriesInfo,
 };
 use pulse_storage::{Agg, RangeParams, Storage, StorageError};
 use tonic::{Request, Response, Status};
@@ -80,6 +80,54 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
                 .collect(),
         }))
     }
+
+    async fn log_query(
+        &self,
+        request: Request<LogQueryRequest>,
+    ) -> Result<Response<LogQueryResponse>, Status> {
+        let request = request.into_inner();
+        if request.end_ms <= request.start_ms {
+            return Err(Status::invalid_argument(
+                "end_ms must be greater than start_ms",
+            ));
+        }
+        let limit = normalize_log_limit(request.limit);
+        let storage = Arc::clone(&self.storage);
+        let rows = run_blocking(move || {
+            storage.query_logs(
+                &request.node_id,
+                request.start_ms,
+                request.end_ms,
+                request.min_severity,
+                &request.contains,
+                limit,
+            )
+        })
+        .await?;
+        let records = rows
+            .into_iter()
+            .map(|row| {
+                let attrs = serde_json::from_str(&row.attrs_json).map_err(|error| {
+                    tracing::error!(%error, "stored log attributes are corrupt");
+                    Status::internal("stored log attributes are corrupt")
+                })?;
+                Ok(LogRecord {
+                    ts_ms: row.ts_ms,
+                    severity: row.severity,
+                    body: row.body,
+                    attrs,
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        Ok(Response::new(LogQueryResponse { records }))
+    }
+}
+
+fn normalize_log_limit(limit: u32) -> usize {
+    match limit {
+        0 => 500,
+        limit => limit.min(5_000) as usize,
+    }
 }
 
 /// Proto `Aggregation` -> storage `Agg`, per the task contract:
@@ -118,4 +166,19 @@ where
                 Status::internal(other.to_string())
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_log_limit;
+
+    #[test]
+    fn zero_log_limit_defaults_to_five_hundred() {
+        assert_eq!(normalize_log_limit(0), 500);
+    }
+
+    #[test]
+    fn log_limit_is_capped_at_five_thousand() {
+        assert_eq!(normalize_log_limit(u32::MAX), 5_000);
+    }
 }

@@ -2,7 +2,9 @@
 //! for tail/chunk merging, bucket aggregation, and rate semantics.
 
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType};
-use pulse_storage::{Agg, RangeParams, RetentionPolicy, SqliteStorage, Storage, StorageError};
+use pulse_storage::{
+    Agg, LogRow, RangeParams, RetentionPolicy, SqliteStorage, Storage, StorageError,
+};
 
 fn key(node: &str, metric: &str) -> SeriesKey {
     let mut labels = Labels::new();
@@ -546,4 +548,121 @@ fn tail_same_timestamp_dedup_keeps_last_written_value() {
             value: 2.0,
         }]
     );
+}
+
+fn log_row(ts_ms: i64, severity: i32, body: &str) -> LogRow {
+    LogRow {
+        ts_ms,
+        severity,
+        body: body.into(),
+        attrs_json: r#"{"source":"test"}"#.into(),
+    }
+}
+
+#[test]
+fn query_logs_filters_severity_and_contains_case_insensitively() {
+    let (_dir, storage) = open_tmp();
+    storage
+        .write_logs(
+            "n1",
+            vec![
+                log_row(1_000, 5, "startup complete"),
+                log_row(2_000, 9, "Disk ERROR detected"),
+                log_row(3_000, 13, "unrelated failure"),
+            ],
+        )
+        .unwrap();
+
+    let rows = storage.query_logs("n1", 0, 4_000, 9, "error", 100).unwrap();
+
+    assert_eq!(rows, vec![log_row(2_000, 9, "Disk ERROR detected")]);
+}
+
+#[test]
+fn query_logs_returns_newest_first_and_honors_limit() {
+    let (_dir, storage) = open_tmp();
+    storage
+        .write_logs(
+            "n1",
+            vec![
+                log_row(2_000, 9, "second"),
+                log_row(1_000, 9, "first"),
+                log_row(3_000, 9, "third"),
+            ],
+        )
+        .unwrap();
+
+    let rows = storage.query_logs("n1", 0, 4_000, 0, "", 2).unwrap();
+
+    assert_eq!(
+        rows,
+        vec![log_row(3_000, 9, "third"), log_row(2_000, 9, "second")]
+    );
+}
+
+#[test]
+fn aged_log_tail_seals_on_materialize_tick_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pulse.sqlite");
+    {
+        let storage = SqliteStorage::open(&path).unwrap();
+        storage
+            .write_logs("n1", vec![log_row(1_000, 9, "persist me")])
+            .unwrap();
+        let future_tick_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 60_000;
+        storage.materialize_rollups(future_tick_ms).unwrap();
+    }
+
+    let reopened = SqliteStorage::open(&path).unwrap();
+    let rows = reopened.query_logs("n1", 0, 100_000, 0, "", 100).unwrap();
+
+    assert_eq!(rows, vec![log_row(1_000, 9, "persist me")]);
+}
+
+#[test]
+fn full_log_tail_seals_at_five_hundred_twelve_records_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pulse.sqlite");
+    {
+        let storage = SqliteStorage::open(&path).unwrap();
+        let rows = (0..512)
+            .map(|index| log_row(index, 9, &format!("record {index}")))
+            .collect();
+        storage.write_logs("n1", rows).unwrap();
+    }
+
+    let reopened = SqliteStorage::open(&path).unwrap();
+    let rows = reopened.query_logs("n1", 0, 1_000, 0, "", 1_000).unwrap();
+
+    assert_eq!(rows.len(), 512);
+}
+
+#[test]
+fn purge_removes_expired_log_chunks_and_keeps_newer_chunks() {
+    let (_dir, storage) = open_tmp();
+    storage
+        .write_logs("n1", vec![log_row(1_000, 9, "old")])
+        .unwrap();
+    storage.flush().unwrap();
+    storage
+        .write_logs("n1", vec![log_row(20_000, 9, "new")])
+        .unwrap();
+    storage.flush().unwrap();
+    let policy = RetentionPolicy {
+        raw_ttl_ms: 100_000,
+        tier1_ttl_ms: 100_000,
+        tier2_ttl_ms: 100_000,
+        tier3_ttl_ms: 100_000,
+        logs_ttl_ms: 10_000,
+    };
+
+    let stats = storage.purge(25_000, &policy).unwrap();
+    let rows = storage.query_logs("n1", 0, 30_000, 0, "", 100).unwrap();
+
+    assert_eq!(stats.log_chunks, 1);
+    assert_eq!(rows, vec![log_row(20_000, 9, "new")]);
 }

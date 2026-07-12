@@ -40,6 +40,15 @@ pub struct SeriesData {
     pub points: Vec<Point>,
 }
 
+/// One stored log record. Attributes are encoded as a JSON string map.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LogRow {
+    pub ts_ms: i64,
+    pub severity: i32,
+    pub body: String,
+    pub attrs_json: String,
+}
+
 /// Retention durations for raw chunks, rollup tiers, and log chunks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetentionPolicy {
@@ -67,6 +76,10 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Codec(#[from] pulse_model::CodecError),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("invalid parameters: {0}")]
     InvalidParams(String),
     #[error("storage lock poisoned")]
@@ -85,6 +98,18 @@ pub trait Storage: Send + Sync + 'static {
         &self,
         matchers: &Labels,
     ) -> Result<Vec<(SeriesKey, SeriesType)>, StorageError>;
+    /// Append log records to one node's tail, sealing full chunks.
+    fn write_logs(&self, node_id: &str, rows: Vec<LogRow>) -> Result<(), StorageError>;
+    /// Query matching log records newest-first.
+    fn query_logs(
+        &self,
+        node_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        min_severity: i32,
+        contains: &str,
+        limit: usize,
+    ) -> Result<Vec<LogRow>, StorageError>;
     /// Materialize all complete sealed-data buckets into every rollup tier.
     fn materialize_rollups(&self, now_ms: i64) -> Result<(), StorageError>;
     /// Delete rows older than their configured retention durations.

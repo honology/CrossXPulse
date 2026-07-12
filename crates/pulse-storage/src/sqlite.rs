@@ -4,14 +4,18 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType, encode_chunk};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::LogRow;
 use crate::{Agg, PurgeStats, RangeParams, RetentionPolicy, SeriesData, Storage, StorageError};
 
 /// Tail buffers seal into a chunk once they reach this many points.
 const SEAL_POINTS: usize = 240;
+const SEAL_LOG_RECORDS: usize = 512;
+const LOG_TAIL_MAX_AGE_MS: i64 = 60_000;
 
 #[derive(Clone, Copy)]
 struct RollupTier {
@@ -40,6 +44,7 @@ const ROLLUP_TIERS: [RollupTier; 3] = [
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
     tails: Mutex<HashMap<u64, TailState>>,
+    log_tails: Mutex<HashMap<String, LogTailState>>,
 }
 
 // Series kind lives only in the `series` table (validated there on every
@@ -48,6 +53,12 @@ pub struct SqliteStorage {
 struct TailState {
     points: Vec<Point>,
     last_sealed_ms: Option<i64>,
+}
+
+#[derive(Clone)]
+struct LogTailState {
+    rows: Vec<LogRow>,
+    started_at_ms: i64,
 }
 
 impl SqliteStorage {
@@ -92,11 +103,20 @@ impl SqliteStorage {
                tier INTEGER NOT NULL,
                hwm_ms INTEGER NOT NULL,
                PRIMARY KEY(series_id, tier)
+             );
+             CREATE TABLE IF NOT EXISTS log_chunks (
+               node_id TEXT NOT NULL,
+               start_ms INTEGER NOT NULL,
+               end_ms INTEGER NOT NULL,
+               n_records INTEGER NOT NULL,
+               data BLOB NOT NULL,
+               PRIMARY KEY(node_id, start_ms)
              );",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
             tails: Mutex::new(HashMap::new()),
+            log_tails: Mutex::new(HashMap::new()),
         })
     }
 
@@ -106,6 +126,14 @@ impl SqliteStorage {
 
     fn lock_tails(&self) -> Result<MutexGuard<'_, HashMap<u64, TailState>>, StorageError> {
         self.tails.lock().map_err(|_| StorageError::LockPoisoned)
+    }
+
+    fn lock_log_tails(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<String, LogTailState>>, StorageError> {
+        self.log_tails
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)
     }
 }
 
@@ -239,8 +267,77 @@ impl Storage for SqliteStorage {
         Ok(out)
     }
 
+    fn write_logs(&self, node_id: &str, rows: Vec<LogRow>) -> Result<(), StorageError> {
+        if node_id.is_empty() {
+            return Err(StorageError::InvalidParams(
+                "log node_id must not be empty".into(),
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let mut log_tails = self.lock_log_tails()?;
+        let tx = conn.transaction()?;
+        let now_ms = system_now_ms();
+        let mut tail = log_tails.get(node_id).cloned().unwrap_or(LogTailState {
+            rows: Vec::new(),
+            started_at_ms: now_ms,
+        });
+        tail.rows.extend(rows);
+        tail.rows.sort_by_key(|row| row.ts_ms);
+        while tail.rows.len() >= SEAL_LOG_RECORDS {
+            insert_log_chunk(&tx, node_id, &tail.rows[..SEAL_LOG_RECORDS])?;
+            tail.rows.drain(..SEAL_LOG_RECORDS);
+            tail.started_at_ms = now_ms;
+        }
+        tx.commit()?;
+        if tail.rows.is_empty() {
+            log_tails.remove(node_id);
+        } else {
+            log_tails.insert(node_id.to_owned(), tail);
+        }
+        Ok(())
+    }
+
+    fn query_logs(
+        &self,
+        node_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        min_severity: i32,
+        contains: &str,
+        limit: usize,
+    ) -> Result<Vec<LogRow>, StorageError> {
+        if end_ms <= start_ms {
+            return Err(StorageError::InvalidParams(
+                "end_ms must be greater than start_ms".into(),
+            ));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let log_tails = self.lock_log_tails()?;
+        let mut rows = read_log_chunk_rows(&conn, node_id, start_ms, end_ms)?;
+        if let Some(tail) = log_tails.get(node_id) {
+            rows.extend(tail.rows.iter().cloned());
+        }
+        let needle = contains.to_lowercase();
+        rows.retain(|row| {
+            row.ts_ms >= start_ms
+                && row.ts_ms < end_ms
+                && row.severity >= min_severity
+                && (needle.is_empty() || row.body.to_lowercase().contains(&needle))
+        });
+        rows.sort_by(|left, right| right.ts_ms.cmp(&left.ts_ms));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
     fn materialize_rollups(&self, now_ms: i64) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
+        let mut log_tails = self.lock_log_tails()?;
         let tx = conn.transaction()?;
         let series = {
             let mut stmt = tx.prepare("SELECT id, kind FROM series ORDER BY id")?;
@@ -264,14 +361,20 @@ impl Storage for SqliteStorage {
                 materialize_series_tier(&tx, id, kind, tier, cutoff_ms)?;
             }
         }
+        let mut staged_log_tails = log_tails.clone();
+        seal_aged_log_tails(&tx, &mut staged_log_tails, now_ms)?;
         tx.commit()?;
+        *log_tails = staged_log_tails;
         Ok(())
     }
 
     fn purge(&self, now_ms: i64, policy: &RetentionPolicy) -> Result<PurgeStats, StorageError> {
         validate_retention_policy(policy)?;
         let mut conn = self.lock_conn()?;
+        let mut log_tails = self.lock_log_tails()?;
         let tx = conn.transaction()?;
+        let mut staged_log_tails = log_tails.clone();
+        seal_aged_log_tails(&tx, &mut staged_log_tails, now_ms)?;
         let raw_chunks = tx.execute(
             "DELETE FROM chunks WHERE end_ms < ?1",
             [now_ms.saturating_sub(policy.raw_ttl_ms)],
@@ -279,15 +382,12 @@ impl Storage for SqliteStorage {
         let tier1_rollups = purge_rollup_tier(&tx, now_ms, 0, policy.tier1_ttl_ms)?;
         let tier2_rollups = purge_rollup_tier(&tx, now_ms, 1, policy.tier2_ttl_ms)?;
         let tier3_rollups = purge_rollup_tier(&tx, now_ms, 2, policy.tier3_ttl_ms)?;
-        let log_chunks = if table_exists(&tx, "log_chunks")? {
-            tx.execute(
-                "DELETE FROM log_chunks WHERE end_ms < ?1",
-                [now_ms.saturating_sub(policy.logs_ttl_ms)],
-            )? as u64
-        } else {
-            0
-        };
+        let log_chunks = tx.execute(
+            "DELETE FROM log_chunks WHERE end_ms < ?1",
+            [now_ms.saturating_sub(policy.logs_ttl_ms)],
+        )? as u64;
         tx.commit()?;
+        *log_tails = staged_log_tails;
         conn.execute_batch("PRAGMA incremental_vacuum;")?;
         Ok(PurgeStats {
             raw_chunks,
@@ -301,6 +401,7 @@ impl Storage for SqliteStorage {
     fn flush(&self) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let mut tails = self.lock_tails()?;
+        let mut log_tails = self.lock_log_tails()?;
         let tx = conn.transaction()?;
 
         // Stage sealed ids first; only clear tails after a successful commit.
@@ -312,12 +413,30 @@ impl Storage for SqliteStorage {
             insert_chunk(&tx, id, &tail.points)?;
             sealed.push((id, tail.points[tail.points.len() - 1].ts_ms));
         }
+        let log_nodes: Vec<String> = log_tails
+            .iter()
+            .filter_map(|(node_id, tail)| {
+                if tail.rows.is_empty() {
+                    None
+                } else {
+                    Some(node_id.clone())
+                }
+            })
+            .collect();
+        for node_id in &log_nodes {
+            if let Some(tail) = log_tails.get(node_id) {
+                insert_log_chunk(&tx, node_id, &tail.rows)?;
+            }
+        }
         tx.commit()?;
         for (id, last_ms) in sealed {
             if let Some(tail) = tails.get_mut(&id) {
                 tail.points.clear();
                 tail.last_sealed_ms = Some(last_ms);
             }
+        }
+        for node_id in log_nodes {
+            log_tails.remove(&node_id);
         }
         Ok(())
     }
@@ -671,15 +790,107 @@ fn purge_rollup_tier(
     )? as u64)
 }
 
-fn table_exists(tx: &Transaction<'_>, table: &str) -> Result<bool, StorageError> {
-    Ok(tx
+fn seal_aged_log_tails(
+    tx: &Transaction<'_>,
+    log_tails: &mut HashMap<String, LogTailState>,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let aged_nodes: Vec<String> = log_tails
+        .iter()
+        .filter(|(_, tail)| now_ms.saturating_sub(tail.started_at_ms) >= LOG_TAIL_MAX_AGE_MS)
+        .map(|(node_id, _)| node_id.clone())
+        .collect();
+    for node_id in aged_nodes {
+        if let Some(tail) = log_tails.remove(&node_id) {
+            insert_log_chunk(tx, &node_id, &tail.rows)?;
+        }
+    }
+    Ok(())
+}
+
+fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
+fn insert_log_chunk(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    rows: &[LogRow],
+) -> Result<(), StorageError> {
+    let (Some(first), Some(_)) = (rows.first(), rows.last()) else {
+        return Ok(());
+    };
+    let existing: Option<Vec<u8>> = tx
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |_| Ok(()),
+            "SELECT data FROM log_chunks WHERE node_id = ?1 AND start_ms = ?2",
+            params![node_id, first.ts_ms],
+            |row| row.get(0),
         )
-        .optional()?
-        .is_some())
+        .optional()?;
+    let mut merged = match existing {
+        Some(data) => decode_log_rows(&data)?,
+        None => Vec::new(),
+    };
+    merged.extend_from_slice(rows);
+    merged.sort_by_key(|row| row.ts_ms);
+    let Some(last) = merged.last() else {
+        return Ok(());
+    };
+    let data = encode_log_rows(&merged)?;
+    tx.execute(
+        "INSERT INTO log_chunks (node_id, start_ms, end_ms, n_records, data)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(node_id, start_ms) DO UPDATE SET
+           end_ms = excluded.end_ms,
+           n_records = excluded.n_records,
+           data = excluded.data",
+        params![node_id, first.ts_ms, last.ts_ms, merged.len() as i64, data],
+    )?;
+    Ok(())
+}
+
+fn encode_log_rows(rows: &[LogRow]) -> Result<Vec<u8>, StorageError> {
+    let mut jsonl = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut jsonl, row)?;
+        jsonl.push(b'\n');
+    }
+    Ok(zstd::stream::encode_all(jsonl.as_slice(), 0)?)
+}
+
+fn decode_log_rows(data: &[u8]) -> Result<Vec<LogRow>, StorageError> {
+    let jsonl = zstd::stream::decode_all(data)?;
+    let mut rows = Vec::new();
+    for line in jsonl
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        rows.push(serde_json::from_slice(line)?);
+    }
+    Ok(rows)
+}
+
+fn read_log_chunk_rows(
+    conn: &Connection,
+    node_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<LogRow>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT data FROM log_chunks
+         WHERE node_id = ?1 AND start_ms < ?2 AND end_ms >= ?3
+         ORDER BY start_ms DESC",
+    )?;
+    let chunks = stmt.query_map(params![node_id, end_ms, start_ms], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    let mut rows = Vec::new();
+    for chunk in chunks {
+        rows.extend(decode_log_rows(&chunk?)?);
+    }
+    Ok(rows)
 }
 
 fn ensure_series(

@@ -8,8 +8,10 @@ license.workspace = true
 pulse-model = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

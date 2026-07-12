@@ -4,20 +4,24 @@
 
 use std::sync::Arc;
 
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsServiceServer;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord as OtlpLogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
     metric::Data, number_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use pulse_collector::auth::BearerAuth;
-use pulse_ingest::OtlpMetricsService;
+use pulse_ingest::{OtlpLogsService, OtlpMetricsService};
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
-use pulse_proto::pulse::v1::{Aggregation, ListSeriesRequest, RangeQueryRequest};
+use pulse_proto::pulse::v1::{Aggregation, ListSeriesRequest, LogQueryRequest, RangeQueryRequest};
 use pulse_query::PulseQueryService;
 use pulse_storage::SqliteStorage;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -86,6 +90,41 @@ fn sum_metric(
     }
 }
 
+fn logs_request(resources: Vec<(&str, Vec<OtlpLogRecord>)>) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: resources
+            .into_iter()
+            .map(|(node, records)| ResourceLogs {
+                resource: Some(Resource {
+                    attributes: if node.is_empty() {
+                        vec![kv("host.name", "e2e-host")]
+                    } else {
+                        vec![kv("crossx.node.id", node), kv("host.name", "e2e-host")]
+                    },
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect(),
+    }
+}
+
+fn log_record(ts_ms: i64, severity: i32, body: &str) -> OtlpLogRecord {
+    OtlpLogRecord {
+        time_unix_nano: ts_ms as u64 * 1_000_000,
+        severity_number: severity,
+        body: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(body.into())),
+        }),
+        attributes: vec![kv("log.source", "file")],
+        ..Default::default()
+    }
+}
+
 /// Serve OTLP ingest + PulseQuery over one storage on ephemeral ports.
 /// Returns (otlp_port, query_port).
 async fn serve_pair(storage: Arc<SqliteStorage>, auth_token: Option<String>) -> (u16, u16) {
@@ -101,6 +140,12 @@ async fn serve_pair(storage: Arc<SqliteStorage>, auth_token: Option<String>) -> 
         tonic::transport::Server::builder()
             .add_service(InterceptedService::new(
                 MetricsServiceServer::new(OtlpMetricsService {
+                    storage: Arc::clone(&otlp_storage),
+                }),
+                otlp_auth.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                LogsServiceServer::new(OtlpLogsService {
                     storage: otlp_storage,
                 }),
                 otlp_auth,
@@ -296,4 +341,57 @@ async fn auth_token_gates_both_servers() {
         .metadata_mut()
         .insert("authorization", "Bearer sekrit".parse().unwrap());
     assert!(query.list_series(authed).await.is_ok());
+}
+
+#[tokio::test]
+async fn otlp_logs_ingest_to_log_query_roundtrip_rejects_invalid_whole_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::open(&dir.path().join("pulse.sqlite")).unwrap());
+    let (otlp_port, query_port) = serve_pair(storage, None).await;
+    let mut ingest = LogsServiceClient::connect(format!("http://127.0.0.1:{otlp_port}"))
+        .await
+        .unwrap();
+
+    ingest
+        .export(logs_request(vec![(
+            "n1",
+            vec![
+                log_record(BASE_MS, 9, "startup complete"),
+                log_record(BASE_MS + 1_000, 13, "Disk ERROR detected"),
+            ],
+        )]))
+        .await
+        .unwrap();
+    let rejected = ingest
+        .export(logs_request(vec![
+            (
+                "n1",
+                vec![log_record(BASE_MS + 2_000, 17, "must not persist")],
+            ),
+            ("", vec![log_record(BASE_MS + 3_000, 9, "missing node")]),
+        ]))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
+
+    let mut query = PulseQueryClient::connect(format!("http://127.0.0.1:{query_port}"))
+        .await
+        .unwrap();
+    let response = query
+        .log_query(LogQueryRequest {
+            node_id: "n1".into(),
+            start_ms: BASE_MS,
+            end_ms: BASE_MS + 10_000,
+            min_severity: 9,
+            contains: String::new(),
+            limit: 500,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(response.records.len(), 2);
+    assert_eq!(response.records[0].body, "Disk ERROR detected");
+    assert_eq!(response.records[1].body, "startup complete");
+    assert_eq!(response.records[0].attrs.get("log.source").unwrap(), "file");
 }

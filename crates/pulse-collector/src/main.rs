@@ -11,8 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsServiceServer;
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
-use pulse_ingest::OtlpMetricsService;
+use pulse_ingest::{OtlpLogsService, OtlpMetricsService};
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
 use pulse_proto::pulse::v1::{Aggregation, RangeQueryRequest};
@@ -166,6 +167,12 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     let otlp_server = tonic::transport::Server::builder()
         .add_service(InterceptedService::new(
             MetricsServiceServer::new(OtlpMetricsService {
+                storage: Arc::clone(&storage),
+            }),
+            auth.clone(),
+        ))
+        .add_service(InterceptedService::new(
+            LogsServiceServer::new(OtlpLogsService {
                 storage: Arc::clone(&storage),
             }),
             auth.clone(),

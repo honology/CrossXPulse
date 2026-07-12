@@ -6,9 +6,9 @@ use std::sync::Arc;
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType};
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
-use pulse_proto::pulse::v1::{Aggregation, ListSeriesRequest, RangeQueryRequest};
+use pulse_proto::pulse::v1::{Aggregation, ListSeriesRequest, LogQueryRequest, RangeQueryRequest};
 use pulse_query::PulseQueryService;
-use pulse_storage::{SqliteStorage, Storage};
+use pulse_storage::{LogRow, SqliteStorage, Storage};
 use tokio_stream::wrappers::TcpListenerStream;
 
 fn node_labels(node: &str) -> Labels {
@@ -136,4 +136,56 @@ async fn range_query_rejects_inverted_window() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn log_query_returns_newest_first_with_filters_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::open(&dir.path().join("pulse.sqlite")).unwrap());
+    storage
+        .write_logs(
+            "n1",
+            vec![
+                LogRow {
+                    ts_ms: 1_000,
+                    severity: 9,
+                    body: "disk error one".into(),
+                    attrs_json: r#"{"source":"file"}"#.into(),
+                },
+                LogRow {
+                    ts_ms: 2_000,
+                    severity: 13,
+                    body: "DISK ERROR two".into(),
+                    attrs_json: r#"{"source":"journald"}"#.into(),
+                },
+                LogRow {
+                    ts_ms: 3_000,
+                    severity: 17,
+                    body: "unrelated fatal".into(),
+                    attrs_json: "{}".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let (port, _server) = serve_storage(storage).await;
+    let mut client = PulseQueryClient::connect(format!("http://127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let response = client
+        .log_query(LogQueryRequest {
+            node_id: "n1".into(),
+            start_ms: 0,
+            end_ms: 4_000,
+            min_severity: 9,
+            contains: "error".into(),
+            limit: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(response.records.len(), 1);
+    assert_eq!(response.records[0].ts_ms, 2_000);
+    assert_eq!(response.records[0].attrs.get("source").unwrap(), "journald");
 }

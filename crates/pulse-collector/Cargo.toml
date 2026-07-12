@@ -10,7 +10,7 @@ pulse-storage = { workspace = true }
 pulse-proto = { workspace = true }
 pulse-ingest = { workspace = true }
 pulse-query = { workspace = true }
-opentelemetry-proto = { version = "0.32", features = ["gen-tonic", "metrics"] }
+opentelemetry-proto = { version = "0.32", features = ["gen-tonic", "logs", "metrics"] }
 tokio = { workspace = true }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { workspace = true }

@@ -5,6 +5,7 @@ option go_package = "crossxclient-go/pkg/services/telemetry/pulsepb;pulsepb";
 service PulseQuery {
   rpc RangeQuery(RangeQueryRequest) returns (RangeQueryResponse);
   rpc ListSeries(ListSeriesRequest) returns (ListSeriesResponse);
+  rpc LogQuery(LogQueryRequest) returns (LogQueryResponse);
 }
 
 enum Aggregation {
@@ -31,3 +32,19 @@ message RangeQueryResponse { repeated SeriesFrame frames = 1; }
 message ListSeriesRequest { map<string, string> label_matchers = 1; }
 message SeriesInfo { string metric = 1; map<string, string> labels = 2; string type = 3; } // "gauge" | "cumulative"
 message ListSeriesResponse { repeated SeriesInfo series = 1; }
+
+message LogQueryRequest {
+  string node_id = 1;
+  int64 start_ms = 2;
+  int64 end_ms = 3;
+  int32 min_severity = 4;
+  string contains = 5;
+  uint32 limit = 6; // 0 = 500; hard cap 5000
+}
+message LogRecord {
+  int64 ts_ms = 1;
+  int32 severity = 2;
+  string body = 3;
+  map<string, string> attrs = 4;
+}
+message LogQueryResponse { repeated LogRecord records = 1; } // newest-first

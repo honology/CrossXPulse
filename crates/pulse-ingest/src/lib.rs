@@ -2,11 +2,16 @@
 //! monotonic cumulative sums only; anything else rejects the whole request.
 
 pub mod map;
+pub mod map_logs;
 
 pub use map::{MapError, map_request};
+pub use map_logs::{LogMapError, map_logs_request};
 
 use std::sync::Arc;
 
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse, logs_service_server::LogsService,
+};
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
     metrics_service_server::MetricsService,
@@ -16,6 +21,11 @@ use tonic::{Request, Response, Status};
 
 /// OTLP `MetricsService` implementation over the storage engine.
 pub struct OtlpMetricsService<S: Storage> {
+    pub storage: Arc<S>,
+}
+
+/// OTLP `LogsService` implementation over the storage engine.
+pub struct OtlpLogsService<S: Storage> {
     pub storage: Arc<S>,
 }
 
@@ -41,6 +51,37 @@ impl<S: Storage> MetricsService for OtlpMetricsService<S> {
             Err(e) => {
                 tracing::error!(error = %e, "storage write failed");
                 Err(Status::internal(e.to_string()))
+            }
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl<S: Storage> LogsService for OtlpLogsService<S> {
+    async fn export(
+        &self,
+        request: Request<ExportLogsServiceRequest>,
+    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        // Map and validate the complete request before starting any writes.
+        let batches = map_logs_request(request.get_ref()).map_err(|error| {
+            tracing::warn!(%error, "rejecting OTLP logs export request");
+            Status::invalid_argument(error.to_string())
+        })?;
+        let storage = Arc::clone(&self.storage);
+        let written = tokio::task::spawn_blocking(move || {
+            for (node_id, rows) in batches {
+                storage.write_logs(&node_id, rows)?;
+            }
+            Ok::<(), StorageError>(())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("storage write task failed: {error}")))?;
+        match written {
+            Ok(()) => Ok(Response::new(ExportLogsServiceResponse::default())),
+            Err(StorageError::InvalidParams(message)) => Err(Status::invalid_argument(message)),
+            Err(error) => {
+                tracing::error!(%error, "log storage write failed");
+                Err(Status::internal(error.to_string()))
             }
         }
     }
