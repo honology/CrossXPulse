@@ -5,3 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pulse-model = { workspace = true }
+pulse-storage = { workspace = true }
+opentelemetry-proto = { version = "0.32", features = ["gen-tonic", "metrics"] }
+tonic = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
