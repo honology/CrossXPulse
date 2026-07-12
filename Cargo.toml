@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pulse-model",
+    "crates/pulse-storage",
+    "crates/pulse-proto",
+    "crates/pulse-ingest",
+    "crates/pulse-query",
+    "crates/pulse-collector",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/honology/crossx-pulse"
+
+[workspace.dependencies]
+pulse-model = { path = "crates/pulse-model" }
+pulse-storage = { path = "crates/pulse-storage" }
+pulse-proto = { path = "crates/pulse-proto" }
+pulse-ingest = { path = "crates/pulse-ingest" }
+pulse-query = { path = "crates/pulse-query" }
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+zstd = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+tempfile = "3"
