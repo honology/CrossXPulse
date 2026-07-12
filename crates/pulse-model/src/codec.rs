@@ -58,10 +58,22 @@ pub fn decode_chunk(data: &[u8]) -> Result<Vec<Point>, CodecError> {
         .map_err(|e| CodecError::Corrupt(format!("zstd decode failed: {e}")))?;
     let mut cursor = payload.as_slice();
 
-    let n = read_uvarint(&mut cursor)? as usize;
+    let n = read_uvarint(&mut cursor)?;
     if n == 0 {
         return Ok(Vec::new());
     }
+    // Validate the untrusted count against the payload before allocating:
+    // n points need at least 8 bytes (first_ts) + 1 byte per delta varint
+    // + 8 bytes per value. A corrupt count must yield Corrupt, not a
+    // capacity-overflow panic or an allocation abort.
+    let min_len = 8u128 + (u128::from(n) - 1) + u128::from(n) * 8;
+    if (cursor.len() as u128) < min_len {
+        return Err(CodecError::Corrupt(format!(
+            "claimed {n} points but payload holds only {} bytes",
+            cursor.len()
+        )));
+    }
+    let n = n as usize;
     let mut timestamps = Vec::with_capacity(n);
     timestamps.push(read_i64_le(&mut cursor)?);
     for _ in 1..n {
@@ -202,5 +214,24 @@ mod tests {
     #[test]
     fn empty_chunk_roundtrips_to_empty_vec() {
         assert_eq!(decode_chunk(&encode_chunk(&[])).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn decode_rejects_absurd_point_count_when_payload_is_small() {
+        // A corrupt chunk claiming more points than its payload could ever
+        // hold must yield Corrupt — not a capacity-overflow panic (which
+        // would poison the storage mutexes) or an allocation abort.
+        for claimed_n in [1u64 << 61, 1u64 << 40, 1_000] {
+            let mut payload = Vec::new();
+            write_uvarint(&mut payload, claimed_n);
+            let compressed =
+                zstd::encode_all(payload.as_slice(), ZSTD_LEVEL).expect("compress test payload");
+            let mut blob = vec![CODEC_V1];
+            blob.extend_from_slice(&compressed);
+            assert!(
+                matches!(decode_chunk(&blob), Err(CodecError::Corrupt(_))),
+                "claimed n = {claimed_n} must be rejected as corrupt"
+            );
+        }
     }
 }
