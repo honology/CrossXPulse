@@ -94,17 +94,19 @@ fn unix_now_ms() -> anyhow::Result<i64> {
     i64::try_from(millis).map_err(|error| anyhow::anyhow!("system clock out of range: {error}"))
 }
 
-/// Await both servers, aborting the survivor as soon as either fails so the
-/// process exits and the supervisor restarts it — a half-alive collector
-/// would pass the query-port health check while ingestion is silently dead
-/// (plan D2). Storage is flushed before any serve error propagates so
-/// buffered tail points are sealed on every exit path.
+/// Await all servers (OTLP/gRPC, pulse.v1 query, HTTP surface), aborting the
+/// survivors as soon as any fails so the process exits and the supervisor
+/// restarts it — a half-alive collector would pass the query-port health
+/// check while ingestion is silently dead (plan D2). Storage is flushed
+/// before any serve error propagates so buffered tail points are sealed on
+/// every exit path.
 pub async fn join_servers_and_flush<S: Storage>(
     otlp: impl Future<Output = anyhow::Result<()>>,
     query: impl Future<Output = anyhow::Result<()>>,
+    http: impl Future<Output = anyhow::Result<()>>,
     storage: &S,
 ) -> anyhow::Result<()> {
-    let serve_result = tokio::try_join!(otlp, query);
+    let serve_result = tokio::try_join!(otlp, query, http);
     let flush_result = storage.flush();
     serve_result?;
     flush_result?;

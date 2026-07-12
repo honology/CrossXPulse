@@ -1295,8 +1295,10 @@ name = "pulse-collector"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "opentelemetry-proto",
+ "pulse-http",
  "pulse-ingest",
  "pulse-model",
  "pulse-proto",

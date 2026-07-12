@@ -55,6 +55,9 @@ struct ServeArgs {
     /// pulse.v1 query API bind address.
     #[arg(long)]
     query_bind: Option<String>,
+    /// HTTP bind address (OTLP/HTTP + remote-write + Prometheus API).
+    #[arg(long)]
+    http_bind: Option<String>,
     /// Directory for the SQLite database.
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -128,6 +131,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             let flags = CliOverrides {
                 otlp_bind: args.otlp_bind,
                 query_bind: args.query_bind,
+                http_bind: args.http_bind,
                 data_dir: args.data_dir,
                 auth_token: args.auth_token,
             };
@@ -146,18 +150,22 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     let storage = Arc::new(SqliteStorage::open(&cfg.data_dir.join("pulse.sqlite"))?);
     let auth = BearerAuth::new(cfg.auth_token.clone());
 
-    // Bind both listeners before announcing readiness so the ready line
-    // means both ports actually accept connections.
+    // Bind all listeners before announcing readiness so the ready line
+    // means every port actually accepts connections.
     let otlp_listener = tokio::net::TcpListener::bind(&cfg.otlp_bind)
         .await
         .with_context(|| format!("failed to bind OTLP listener on {}", cfg.otlp_bind))?;
     let query_listener = tokio::net::TcpListener::bind(&cfg.query_bind)
         .await
         .with_context(|| format!("failed to bind query listener on {}", cfg.query_bind))?;
+    let http_listener = tokio::net::TcpListener::bind(&cfg.http_bind)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener on {}", cfg.http_bind))?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut otlp_shutdown = shutdown_rx.clone();
     let mut query_shutdown = shutdown_rx.clone();
+    let mut http_shutdown = shutdown_rx.clone();
     let maintenance = pulse_collector::serve::spawn_maintenance(
         Arc::clone(&storage),
         cfg.retention.clone(),
@@ -190,6 +198,15 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
         .serve_with_incoming_shutdown(TcpListenerStream::new(query_listener), async move {
             let _ = query_shutdown.changed().await;
         });
+    // One HTTP server carrying OTLP/HTTP ingest, remote-write, and the
+    // Prometheus query API (plan M4, locked decision 1).
+    let http_server = axum::serve(
+        http_listener,
+        pulse_http::router(Arc::clone(&storage), cfg.auth_token.clone()),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = http_shutdown.changed().await;
+    });
 
     let signal_shutdown_tx = shutdown_tx.clone();
     tokio::spawn(async move {
@@ -201,11 +218,13 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     tracing::info!(
         otlp_bind = %cfg.otlp_bind,
         query_bind = %cfg.query_bind,
+        http_bind = %cfg.http_bind,
         "pulse-collector ready"
     );
     let serve_result = pulse_collector::serve::join_servers_and_flush(
         async { otlp_server.await.context("OTLP server failed") },
         async { query_server.await.context("query server failed") },
+        async { http_server.await.context("HTTP server failed") },
         storage.as_ref(),
     )
     .await;

@@ -35,10 +35,14 @@ async fn join_should_abort_survivor_and_flush_when_one_server_fails() {
         std::future::pending::<()>().await;
         Ok(())
     };
+    let hanging_http = async {
+        std::future::pending::<()>().await;
+        Ok(())
+    };
 
     let joined = tokio::time::timeout(
         Duration::from_secs(5),
-        join_servers_and_flush(failing_otlp, hanging_query, &storage),
+        join_servers_and_flush(failing_otlp, hanging_query, hanging_http, &storage),
     )
     .await
     .expect("join must return promptly when one server fails");

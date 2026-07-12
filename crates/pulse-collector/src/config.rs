@@ -6,6 +6,9 @@ use pulse_storage::RetentionPolicy;
 
 pub const DEFAULT_OTLP_BIND: &str = "127.0.0.1:4317";
 pub const DEFAULT_QUERY_BIND: &str = "127.0.0.1:4600";
+/// OTLP/HTTP convention port; also carries remote-write + the Prometheus
+/// query API (plan M4, one HTTP server).
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:4318";
 pub const DEFAULT_DATA_DIR: &str = "./pulse-data";
 pub const DEFAULT_RETENTION_RAW: &str = "7d";
 pub const DEFAULT_RETENTION_TIER_1M: &str = "30d";
@@ -18,6 +21,7 @@ pub const DEFAULT_RETENTION_LOGS: &str = "14d";
 pub struct CollectorConfig {
     pub otlp_bind: String,
     pub query_bind: String,
+    pub http_bind: String,
     pub data_dir: PathBuf,
     pub auth_token: Option<String>,
     pub retention: RetentionPolicy,
@@ -28,6 +32,7 @@ pub struct CollectorConfig {
 pub struct CliOverrides {
     pub otlp_bind: Option<String>,
     pub query_bind: Option<String>,
+    pub http_bind: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub auth_token: Option<String>,
 }
@@ -37,6 +42,7 @@ pub struct CliOverrides {
 struct PartialConfig {
     otlp_bind: Option<String>,
     query_bind: Option<String>,
+    http_bind: Option<String>,
     data_dir: Option<PathBuf>,
     auth_token: Option<String>,
     retention: Option<PartialRetention>,
@@ -85,6 +91,12 @@ pub fn resolve(
             "PULSE_QUERY_BIND",
             file.query_bind,
             DEFAULT_QUERY_BIND,
+        ),
+        http_bind: layer(
+            flags.http_bind.clone(),
+            "PULSE_HTTP_BIND",
+            file.http_bind,
+            DEFAULT_HTTP_BIND,
         ),
         data_dir: flags
             .data_dir
@@ -190,6 +202,7 @@ mod tests {
         let cfg = resolve(None, &no_env, &CliOverrides::default()).unwrap();
         assert_eq!(cfg.otlp_bind, DEFAULT_OTLP_BIND);
         assert_eq!(cfg.query_bind, DEFAULT_QUERY_BIND);
+        assert_eq!(cfg.http_bind, DEFAULT_HTTP_BIND);
         assert_eq!(cfg.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(cfg.auth_token, None);
         assert_eq!(cfg.retention.raw_ttl_ms, 7 * 24 * 60 * 60 * 1_000);
@@ -204,12 +217,14 @@ mod tests {
         let toml_text = r#"
             otlp_bind = "127.0.0.1:5317"
             query_bind = "127.0.0.1:5600"
+            http_bind = "127.0.0.1:5318"
             data_dir = "D:/pulse"
             auth_token = "secret"
         "#;
         let cfg = resolve(Some(toml_text), &no_env, &CliOverrides::default()).unwrap();
         assert_eq!(cfg.otlp_bind, "127.0.0.1:5317");
         assert_eq!(cfg.query_bind, "127.0.0.1:5600");
+        assert_eq!(cfg.http_bind, "127.0.0.1:5318");
         assert_eq!(cfg.data_dir, PathBuf::from("D:/pulse"));
         assert_eq!(cfg.auth_token.as_deref(), Some("secret"));
     }
@@ -238,6 +253,24 @@ mod tests {
         };
         let cfg = resolve(Some(toml_text), &env, &flags).unwrap();
         assert_eq!(cfg.query_bind, "127.0.0.1:7600");
+    }
+
+    #[test]
+    fn http_bind_layers_flag_over_env_over_toml() {
+        let toml_text = r#"http_bind = "127.0.0.1:5318""#;
+        let env = |key: &str| match key {
+            "PULSE_HTTP_BIND" => Some("127.0.0.1:6318".to_string()),
+            _ => None,
+        };
+        let cfg = resolve(Some(toml_text), &env, &CliOverrides::default()).unwrap();
+        assert_eq!(cfg.http_bind, "127.0.0.1:6318");
+
+        let flags = CliOverrides {
+            http_bind: Some("127.0.0.1:7318".to_string()),
+            ..Default::default()
+        };
+        let cfg = resolve(Some(toml_text), &env, &flags).unwrap();
+        assert_eq!(cfg.http_bind, "127.0.0.1:7318");
     }
 
     #[test]
