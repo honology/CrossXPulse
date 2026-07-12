@@ -1,5 +1,5 @@
-//! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and a
-//! debug range-query client (`query`).
+//! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and
+//! debug clients for range queries (`query`) and log queries (`logs`).
 
 use pulse_collector::{auth, config, relay_ingest};
 
@@ -13,7 +13,7 @@ use anyhow::Context;
 use clap::Parser;
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
-use pulse_proto::pulse::v1::{Aggregation, RangeQueryRequest};
+use pulse_proto::pulse::v1::{Aggregation, LogQueryRequest, RangeQueryRequest};
 use pulse_query::PulseQueryService;
 use pulse_storage::SqliteStorage;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -39,6 +39,8 @@ enum Command {
     Serve(ServeArgs),
     /// Debug client: range-query a running collector, print JSON frames.
     Query(QueryArgs),
+    /// Debug client: log-query a running collector, print JSON records.
+    Logs(LogsArgs),
 }
 
 #[derive(clap::Args)]
@@ -83,6 +85,31 @@ struct QueryArgs {
     /// Aggregation (required when --step-ms > 0).
     #[arg(long, value_enum)]
     agg: Option<CliAgg>,
+    /// Bearer token, when the collector was started with one.
+    #[arg(long)]
+    auth_token: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct LogsArgs {
+    /// Query API address of the running collector.
+    #[arg(long, default_value = "127.0.0.1:4600")]
+    addr: String,
+    /// Node whose logs to fetch (crossx.node.id).
+    #[arg(long)]
+    node: String,
+    /// Window: query the last N seconds.
+    #[arg(long, default_value_t = 300)]
+    last_secs: i64,
+    /// Minimum OTLP severity number; 0 = all records.
+    #[arg(long, default_value_t = 0)]
+    min_severity: i32,
+    /// Case-insensitive body substring filter; empty = no filter.
+    #[arg(long, default_value = "")]
+    contains: String,
+    /// Maximum records returned; 0 = server default.
+    #[arg(long, default_value_t = 0)]
+    limit: u32,
     /// Bearer token, when the collector was started with one.
     #[arg(long)]
     auth_token: Option<String>,
@@ -138,6 +165,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Query(args) => run_query(args).await,
+        Command::Logs(args) => run_logs_query(args).await,
     }
 }
 
@@ -294,30 +322,40 @@ struct JsonFrame {
     samples: Vec<(i64, f64)>,
 }
 
-async fn run_query(args: QueryArgs) -> anyhow::Result<ExitCode> {
-    let now_ms = i64::try_from(
+fn unix_now_ms() -> anyhow::Result<i64> {
+    i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock before unix epoch")?
             .as_millis(),
     )
-    .context("system clock out of i64 millisecond range")?;
+    .context("system clock out of i64 millisecond range")
+}
 
-    let inner = RangeQueryRequest {
-        metric: args.metric,
-        label_matchers: HashMap::from([("crossx.node.id".to_owned(), args.node)]),
-        start_ms: now_ms - args.last_secs * 1_000,
-        end_ms: now_ms,
-        step_ms: args.step_ms,
-        agg: args.agg.map(Aggregation::from).unwrap_or_default() as i32,
-    };
+fn authorized_request<T>(inner: T, auth_token: Option<&str>) -> anyhow::Result<tonic::Request<T>> {
     let mut request = tonic::Request::new(inner);
-    if let Some(token) = &args.auth_token {
+    if let Some(token) = auth_token {
         let value = format!("Bearer {token}")
             .parse()
             .context("auth token is not valid metadata")?;
         request.metadata_mut().insert("authorization", value);
     }
+    Ok(request)
+}
+
+async fn run_query(args: QueryArgs) -> anyhow::Result<ExitCode> {
+    let now_ms = unix_now_ms()?;
+    let request = authorized_request(
+        RangeQueryRequest {
+            metric: args.metric,
+            label_matchers: HashMap::from([("crossx.node.id".to_owned(), args.node)]),
+            start_ms: now_ms - args.last_secs * 1_000,
+            end_ms: now_ms,
+            step_ms: args.step_ms,
+            agg: args.agg.map(Aggregation::from).unwrap_or_default() as i32,
+        },
+        args.auth_token.as_deref(),
+    )?;
 
     let mut client = PulseQueryClient::connect(format!("http://{}", args.addr))
         .await
@@ -340,6 +378,61 @@ async fn run_query(args: QueryArgs) -> anyhow::Result<ExitCode> {
     // Exit 2 on empty frames so scripts can assert data presence (contract
     // used by scripts/e2e-local.ps1).
     if output.frames.is_empty() {
+        Ok(ExitCode::from(2))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct JsonLogsOutput {
+    records: Vec<JsonLogRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonLogRecord {
+    ts_ms: i64,
+    severity: i32,
+    body: String,
+    attrs: std::collections::BTreeMap<String, String>,
+}
+
+async fn run_logs_query(args: LogsArgs) -> anyhow::Result<ExitCode> {
+    let now_ms = unix_now_ms()?;
+    let request = authorized_request(
+        LogQueryRequest {
+            node_id: args.node,
+            start_ms: now_ms - args.last_secs * 1_000,
+            end_ms: now_ms,
+            min_severity: args.min_severity,
+            contains: args.contains,
+            limit: args.limit,
+        },
+        args.auth_token.as_deref(),
+    )?;
+
+    let mut client = PulseQueryClient::connect(format!("http://{}", args.addr))
+        .await
+        .with_context(|| format!("failed to connect to collector at {}", args.addr))?;
+    let response = client.log_query(request).await?.into_inner();
+
+    let output = JsonLogsOutput {
+        records: response
+            .records
+            .into_iter()
+            .map(|record| JsonLogRecord {
+                ts_ms: record.ts_ms,
+                severity: record.severity,
+                body: record.body,
+                attrs: record.attrs.into_iter().collect(),
+            })
+            .collect(),
+    };
+    println!("{}", serde_json::to_string(&output)?);
+
+    // Same contract as `query`: exit 2 on empty results so scripts can
+    // assert data presence (scripts/e2e-local.ps1 logs leg).
+    if output.records.is_empty() {
         Ok(ExitCode::from(2))
     } else {
         Ok(ExitCode::SUCCESS)
