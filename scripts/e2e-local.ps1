@@ -15,6 +15,7 @@ $agentExe = Join-Path $agentRepo 'target\release\crossx-agent.exe'
 
 $otlpAddr = '127.0.0.1:4317'
 $queryAddr = '127.0.0.1:4600'
+$httpAddr = '127.0.0.1:4318'
 $nodeId = 'e2e-node'
 
 $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('pulse-e2e-' + [Guid]::NewGuid().ToString('N'))
@@ -78,7 +79,7 @@ try {
 
     # 2. Pre-flight: the default ports must be free, otherwise the collector
     # either fails to bind or the script talks to a stranger.
-    foreach ($addr in @($otlpAddr, $queryAddr)) {
+    foreach ($addr in @($otlpAddr, $queryAddr, $httpAddr)) {
         if (Test-TcpPortOpen $addr) { Fail "port already in use: $addr (stray collector running?)" }
     }
 
@@ -119,6 +120,24 @@ try {
     Write-Host "Query output: $frames"
     if ($queryExit -eq 2) { Fail 'query returned no frames (ingest -> storage -> query round-trip broke)' }
     if ($queryExit -ne 0) { Fail "query exited $queryExit" }
+
+    # 7. Prometheus API leg (M4): query_range over the HTTP surface must
+    # return a non-empty matrix for the same metric.
+    Write-Host 'Querying Prometheus API query_range...'
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $prom = Invoke-RestMethod -Uri "http://$httpAddr/api/v1/query_range" -Method Get -Body @{
+        query = '{"system.cpu.utilization", "crossx.node.id"="' + $nodeId + '"}'
+        start = [string]($nowSec - 120)
+        end   = [string]$nowSec
+        step  = '5'
+    }
+    if ($prom.status -ne 'success') { Fail "Prometheus API status: $($prom.status)" }
+    if ($prom.data.resultType -ne 'matrix') { Fail "expected resultType matrix, got: $($prom.data.resultType)" }
+    $promSeries = @($prom.data.result)
+    if ($promSeries.Count -lt 1) { Fail 'Prometheus query_range returned an empty matrix' }
+    $promValues = @($promSeries[0].values)
+    if ($promValues.Count -lt 1) { Fail 'Prometheus matrix series carries no values' }
+    Write-Host "Prometheus API OK ($($promValues.Count) samples)."
 
     Write-Host 'E2E OK'
     exit 0
