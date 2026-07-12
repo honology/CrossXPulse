@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType, encode_chunk};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{Agg, RangeParams, SeriesData, Storage, StorageError};
 
@@ -145,8 +145,20 @@ impl Storage for SqliteStorage {
                 // appending preserves ascending order.
                 points.extend(tail.points.iter().copied());
             }
+            // Rate deltas span bucket boundaries, so the first in-window
+            // sample needs the last sample before the window as its pair.
+            // Loaded points cover straddling chunks and the tail; when none
+            // precede the window the seed lives in an older sealed chunk.
+            let seed = if q.agg == Agg::Rate {
+                match points.iter().rev().find(|p| p.ts_ms < q.start_ms) {
+                    Some(p) => Some(*p),
+                    None => read_last_point_before(&conn, id, q.start_ms)?,
+                }
+            } else {
+                None
+            };
             points.retain(|p| p.ts_ms >= q.start_ms && p.ts_ms < q.end_ms);
-            let aggregated = aggregate(&points, q, kind)?;
+            let aggregated = aggregate(&points, seed, q, kind)?;
             if !aggregated.is_empty() {
                 out.push(SeriesData {
                     key,
@@ -320,6 +332,27 @@ fn read_chunk_points(
     Ok(points)
 }
 
+/// Last point of the newest sealed chunk lying entirely before `start_ms` —
+/// the rate seed when no loaded point precedes the query window.
+fn read_last_point_before(
+    conn: &Connection,
+    id: u64,
+    start_ms: i64,
+) -> Result<Option<Point>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT data FROM chunks
+         WHERE series_id = ?1 AND end_ms < ?2
+         ORDER BY end_ms DESC LIMIT 1",
+    )?;
+    let blob: Option<Vec<u8>> = stmt
+        .query_row(params![id as i64, start_ms], |row| row.get(0))
+        .optional()?;
+    match blob {
+        Some(blob) => Ok(pulse_model::decode_chunk(&blob)?.last().copied()),
+        None => Ok(None),
+    }
+}
+
 fn validate_range_params(q: &RangeParams) -> Result<(), StorageError> {
     if q.end_ms <= q.start_ms {
         return Err(StorageError::InvalidParams(
@@ -343,10 +376,13 @@ fn validate_range_params(q: &RangeParams) -> Result<(), StorageError> {
 
 /// Aggregate windowed, ascending `points` per the range-query contract:
 /// empty buckets are omitted, bucket timestamps are the bucket start, and
-/// `Rate` sums positive deltas (counter resets contribute the raw new value)
-/// divided by bucket seconds.
+/// `Rate` takes deltas between consecutive samples across the whole window
+/// (seeded with the last pre-window sample when available), credits each
+/// delta to the bucket containing the later sample, and divides bucket sums
+/// by bucket seconds (counter resets contribute the raw new value).
 fn aggregate(
     points: &[Point],
+    seed: Option<Point>,
     q: &RangeParams,
     kind: SeriesType,
 ) -> Result<Vec<Point>, StorageError> {
@@ -358,18 +394,7 @@ fn aggregate(
                     "rate aggregation is only valid for cumulative sum series".into(),
                 ));
             }
-            Ok(fold_buckets(points, q.start_ms, q.step_ms, |bucket| {
-                let positive_delta_sum: f64 = bucket
-                    .windows(2)
-                    .map(|w| {
-                        let delta = w[1].value - w[0].value;
-                        // Counter reset: the new value is the counter's whole
-                        // contribution since the reset.
-                        if delta >= 0.0 { delta } else { w[1].value }
-                    })
-                    .sum();
-                positive_delta_sum / (q.step_ms as f64 / 1_000.0)
-            }))
+            Ok(rate_buckets(points, seed, q.start_ms, q.step_ms))
         }
         Agg::Avg => Ok(fold_buckets(points, q.start_ms, q.step_ms, |bucket| {
             bucket.iter().map(|p| p.value).sum::<f64>() / bucket.len() as f64
@@ -387,6 +412,38 @@ fn aggregate(
             bucket.iter().map(|p| p.value).sum()
         })),
     }
+}
+
+/// Compute per-second counter rates: iterate consecutive sample pairs across
+/// the whole window (seeded with the last pre-window sample when available)
+/// and credit each delta to the bucket containing the later sample. Deltas
+/// crossing bucket boundaries are never discarded, so `step == sampling
+/// cadence` (the Monitor widget's query shape, plan D6) yields the true
+/// rate. Buckets that receive no delta are omitted.
+fn rate_buckets(points: &[Point], seed: Option<Point>, start_ms: i64, step_ms: i64) -> Vec<Point> {
+    let mut sums: Vec<(i64, f64)> = Vec::new();
+    let mut prev = seed;
+    for &p in points {
+        if let Some(prev_point) = prev {
+            let raw_delta = p.value - prev_point.value;
+            // Counter reset: the new value is the counter's whole
+            // contribution since the reset.
+            let delta = if raw_delta >= 0.0 { raw_delta } else { p.value };
+            let bucket_index = (p.ts_ms - start_ms) / step_ms;
+            match sums.last_mut() {
+                Some((index, sum)) if *index == bucket_index => *sum += delta,
+                _ => sums.push((bucket_index, delta)),
+            }
+        }
+        prev = Some(p);
+    }
+    let step_secs = step_ms as f64 / 1_000.0;
+    sums.into_iter()
+        .map(|(index, sum)| Point {
+            ts_ms: start_ms + index * step_ms,
+            value: sum / step_secs,
+        })
+        .collect()
 }
 
 /// Group ascending points into `[start + i*step, start + (i+1)*step)` buckets

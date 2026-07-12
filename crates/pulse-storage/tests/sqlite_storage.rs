@@ -178,6 +178,88 @@ fn rate_handles_counter_reset() {
 }
 
 #[test]
+fn rate_with_step_equal_to_cadence_reports_true_per_second_rate() {
+    let (_dir, s) = open_tmp();
+    // The Monitor widget's exact query shape (plan D6): 5s agent cadence,
+    // stepMs 5000, agg rate. Counter grows +1000 bytes per tick: 200 B/s.
+    let pts: Vec<(i64, f64)> = (0..24)
+        .map(|i| (i * 5_000, (i as f64 + 1.0) * 1_000.0))
+        .collect();
+    write_series(&s, "n1", "net", SeriesType::CumulativeSum, &pts);
+
+    let frames = s
+        .range_query(&params("net", "n1", 0, 120_000, 5_000, Agg::Rate))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    // The first bucket has no preceding sample anywhere, so it is omitted;
+    // every following bucket must carry the true per-second rate.
+    let points = &frames[0].points;
+    assert_eq!(points.len(), 23, "got {points:?}");
+    assert_eq!(points[0].ts_ms, 5_000);
+    assert!(
+        points.iter().all(|p| p.value == 200.0),
+        "every bucket must report 200 B/s, got {points:?}"
+    );
+}
+
+#[test]
+fn rate_seeds_first_bucket_from_last_sample_before_window() {
+    let (_dir, s) = open_tmp();
+    let pts: Vec<(i64, f64)> = (0..24)
+        .map(|i| (i * 5_000, (i as f64 + 1.0) * 1_000.0))
+        .collect();
+    write_series(&s, "n1", "net", SeriesType::CumulativeSum, &pts);
+
+    // Window starts mid-series: the delta into the first bucket comes from
+    // the last sample before the window (ts 5000), so no bucket is dropped.
+    let frames = s
+        .range_query(&params("net", "n1", 10_000, 30_000, 5_000, Agg::Rate))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let points = &frames[0].points;
+    let ts: Vec<i64> = points.iter().map(|p| p.ts_ms).collect();
+    assert_eq!(ts, vec![10_000, 15_000, 20_000, 25_000]);
+    assert!(
+        points.iter().all(|p| p.value == 200.0),
+        "seeded buckets must report 200 B/s, got {points:?}"
+    );
+}
+
+#[test]
+fn rate_seed_reads_sealed_chunk_when_no_loaded_point_precedes_window() {
+    let (_dir, s) = open_tmp();
+    // Seal everything before the window into a chunk that does NOT overlap
+    // the query range, so the seed must come from a dedicated lookup.
+    write_series(
+        &s,
+        "n1",
+        "net",
+        SeriesType::CumulativeSum,
+        &[(0, 1_000.0), (5_000, 2_000.0), (10_000, 3_000.0)],
+    );
+    s.flush().unwrap();
+    write_series(
+        &s,
+        "n1",
+        "net",
+        SeriesType::CumulativeSum,
+        &[(15_000, 4_000.0), (20_000, 5_000.0)],
+    );
+
+    let frames = s
+        .range_query(&params("net", "n1", 15_000, 25_000, 5_000, Agg::Rate))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let points = &frames[0].points;
+    let ts: Vec<i64> = points.iter().map(|p| p.ts_ms).collect();
+    assert_eq!(ts, vec![15_000, 20_000]);
+    assert!(
+        points.iter().all(|p| p.value == 200.0),
+        "buckets seeded from the sealed chunk must report 200 B/s, got {points:?}"
+    );
+}
+
+#[test]
 fn rate_on_gauge_is_invalid() {
     let (_dir, s) = open_tmp();
     write_series(&s, "n1", "m", SeriesType::Gauge, &[(0, 1.0), (5_000, 2.0)]);
