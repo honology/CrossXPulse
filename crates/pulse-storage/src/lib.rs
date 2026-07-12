@@ -1,1 +1,70 @@
+//! Storage engine for pulse-collector: the [`Storage`] trait plus the
+//! default SQLite implementation ([`SqliteStorage`]).
 
+pub mod sqlite;
+
+pub use sqlite::SqliteStorage;
+
+use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType};
+
+/// Aggregation applied per step bucket in a range query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agg {
+    Raw,
+    Avg,
+    Min,
+    Max,
+    Sum,
+    Rate,
+}
+
+/// Parameters for [`Storage::range_query`].
+#[derive(Debug, Clone)]
+pub struct RangeParams {
+    pub metric: String,
+    /// Exact-match AND semantics; empty = all series of the metric.
+    pub label_matchers: Labels,
+    /// Inclusive start.
+    pub start_ms: i64,
+    /// Exclusive end.
+    pub end_ms: i64,
+    /// 0 => `Agg::Raw` required.
+    pub step_ms: i64,
+    pub agg: Agg,
+}
+
+/// One series' points in a range-query result.
+#[derive(Debug, Clone)]
+pub struct SeriesData {
+    pub key: SeriesKey,
+    pub points: Vec<Point>,
+}
+
+/// Errors from the storage engine.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Codec(#[from] pulse_model::CodecError),
+    #[error("invalid parameters: {0}")]
+    InvalidParams(String),
+    #[error("storage lock poisoned")]
+    LockPoisoned,
+}
+
+/// Storage engine seam (spec section 4): SQLite today, swappable later.
+pub trait Storage: Send + Sync + 'static {
+    fn write(&self, batch: Vec<SeriesPoints>) -> Result<(), StorageError>;
+    fn range_query(&self, q: &RangeParams) -> Result<Vec<SeriesData>, StorageError>;
+    fn list_series(&self, matchers: &Labels) -> Result<Vec<SeriesKey>, StorageError>;
+    /// Like [`Storage::list_series`] but with each series' kind — the query
+    /// API's ListSeries response carries a type field, which `SeriesKey`
+    /// alone cannot provide.
+    fn list_series_info(
+        &self,
+        matchers: &Labels,
+    ) -> Result<Vec<(SeriesKey, SeriesType)>, StorageError>;
+    /// Seal all tail buffers to chunks.
+    fn flush(&self) -> Result<(), StorageError>;
+}
