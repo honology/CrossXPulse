@@ -464,12 +464,17 @@ struct RollupBucket {
     has_delta: bool,
 }
 
+/// Pick the widest tier whose step spans at least two rollup windows (plan
+/// M2.B). Start/step alignment is deliberately NOT required: real queries
+/// derive `start_ms` from "now" and would otherwise always fall back to the
+/// raw path, silently losing all history older than the raw TTL. Unaligned
+/// grids are answered approximately — see [`query_rollups`].
 fn select_rollup_tier(q: &RangeParams) -> Option<RollupTier> {
-    ROLLUP_TIERS.iter().rev().copied().find(|tier| {
-        q.step_ms >= 2 * tier.width_ms
-            && q.start_ms.rem_euclid(tier.width_ms) == 0
-            && q.step_ms.rem_euclid(tier.width_ms) == 0
-    })
+    ROLLUP_TIERS
+        .iter()
+        .rev()
+        .copied()
+        .find(|tier| q.step_ms >= 2 * tier.width_ms)
 }
 
 fn query_hybrid(
@@ -514,6 +519,14 @@ fn query_hybrid(
     Ok(points)
 }
 
+/// Compose stepped buckets from rollup rows over `[q.start_ms, end_ms)`.
+///
+/// Each rollup window is credited to the query bucket containing its start.
+/// Only windows lying wholly inside the range participate, so nothing is
+/// double-counted against the raw remainder that begins at `end_ms`. On a
+/// tier-aligned grid this is exact; on an unaligned grid the ragged edge
+/// windows (less than one tier width per edge) are approximated away — the
+/// documented price for keeping rollup-only history reachable.
 fn query_rollups(
     conn: &Connection,
     id: u64,
@@ -524,21 +537,24 @@ fn query_rollups(
     let mut stmt = conn.prepare(
         "SELECT start_ms, sum, count, min, max, first, last, delta_sum
          FROM rollups
-         WHERE series_id = ?1 AND tier = ?2 AND start_ms >= ?3 AND start_ms < ?4
+         WHERE series_id = ?1 AND tier = ?2 AND start_ms >= ?3 AND start_ms + ?4 <= ?5
          ORDER BY start_ms",
     )?;
-    let rows = stmt.query_map(params![id as i64, tier.code, q.start_ms, end_ms], |row| {
-        Ok(RollupRow {
-            start_ms: row.get(0)?,
-            sum: row.get(1)?,
-            count: row.get(2)?,
-            min: row.get(3)?,
-            max: row.get(4)?,
-            first: row.get(5)?,
-            last: row.get(6)?,
-            delta_sum: row.get(7)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![id as i64, tier.code, q.start_ms, tier.width_ms, end_ms],
+        |row| {
+            Ok(RollupRow {
+                start_ms: row.get(0)?,
+                sum: row.get(1)?,
+                count: row.get(2)?,
+                min: row.get(3)?,
+                max: row.get(4)?,
+                first: row.get(5)?,
+                last: row.get(6)?,
+                delta_sum: row.get(7)?,
+            })
+        },
+    )?;
     let mut rollups = Vec::new();
     for row in rows {
         rollups.push(row?);

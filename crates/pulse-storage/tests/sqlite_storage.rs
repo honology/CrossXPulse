@@ -412,6 +412,85 @@ fn rollup_answer_equals_raw_for_seeded_gauges_and_counters_with_resets() {
     }
 }
 
+// Deleting every raw chunk leaves rollups as the only possible answer, so
+// this test fails if the planner ever stops reading the rollups table (a
+// regression the rollup==raw equivalence test cannot see).
+#[test]
+fn range_query_answers_from_rollups_alone_after_raw_chunks_are_deleted() {
+    const END_MS: i64 = 3_600_000;
+    const STEP_MS: i64 = 300_000;
+
+    for (metric, kind, points, agg) in [
+        (
+            "gauge",
+            SeriesType::Gauge,
+            generated_gauge(7, END_MS),
+            Agg::Avg,
+        ),
+        (
+            "counter",
+            SeriesType::CumulativeSum,
+            generated_counter(7, END_MS),
+            Agg::Rate,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pulse.sqlite");
+        let storage = SqliteStorage::open(&path).unwrap();
+        write_series(&storage, "n1", metric, kind, &points);
+        storage.flush().unwrap();
+        storage.materialize_rollups(END_MS).unwrap();
+
+        let query = params(metric, "n1", 0, END_MS, STEP_MS, agg);
+        let before = storage.range_query(&query).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DELETE FROM chunks", []).unwrap();
+        }
+        let after = storage.range_query(&query).unwrap();
+
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1, "history vanished with the raw chunks");
+        assert_points_close(&after[0].points, &before[0].points);
+    }
+}
+
+// Real clients derive start_ms from "now", which is never tier-aligned; the
+// planner must still answer from rollups once raw chunks are purged instead
+// of silently returning nothing (the raw path has no data anymore).
+#[test]
+fn unaligned_start_query_returns_rollup_history_after_raw_chunks_are_deleted() {
+    const END_MS: i64 = 3_600_000;
+    const STEP_MS: i64 = 300_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pulse.sqlite");
+    let storage = SqliteStorage::open(&path).unwrap();
+    let points: Vec<(i64, f64)> = (0..=END_MS / 5_000).map(|i| (i * 5_000, 5.0)).collect();
+    write_series(&storage, "n1", "m", SeriesType::Gauge, &points);
+    storage.flush().unwrap();
+    storage.materialize_rollups(END_MS).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM chunks", []).unwrap();
+    }
+
+    let frames = storage
+        .range_query(&params("m", "n1", 5_000, END_MS + 5_000, STEP_MS, Agg::Avg))
+        .unwrap();
+
+    // Rollup windows fully inside [5000, 3305000) answer buckets 0..=10; the
+    // final ragged bucket would come from raw, which is gone.
+    assert_eq!(frames.len(), 1, "history vanished for an unaligned start");
+    let expected: Vec<Point> = (0..11)
+        .map(|i| Point {
+            ts_ms: 5_000 + i * STEP_MS,
+            value: 5.0,
+        })
+        .collect();
+    assert_points_close(&frames[0].points, &expected);
+}
+
 #[test]
 fn materialize_rollups_is_idempotent_via_high_water_mark() {
     let dir = tempfile::tempdir().unwrap();
