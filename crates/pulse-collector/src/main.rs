@@ -180,9 +180,7 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
         });
 
     tokio::spawn(async move {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %e, "failed to listen for ctrl-c");
-        }
+        shutdown_signal().await;
         tracing::info!("shutdown signal received");
         let _ = shutdown_tx.send(true);
     });
@@ -200,6 +198,46 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     .await?;
     tracing::info!("storage flushed; exiting");
     Ok(())
+}
+
+/// Resolves when a shutdown signal arrives: Ctrl-C everywhere, plus
+/// CTRL_BREAK on Windows. CTRL_BREAK matters because it is the only console
+/// event `GenerateConsoleCtrlEvent` can deliver to a *specific* process
+/// group — it is what CrossXClient's supervisor sends its collector child
+/// for a graceful stop (Windows has no SIGTERM equivalent). Both signals
+/// must reach the same flush-and-exit path; the default CTRL_BREAK handler
+/// would otherwise terminate the process with tail buffers unsealed.
+///
+/// A failed listener registration is logged and resolves immediately,
+/// preserving the previous fail-safe: a collector that cannot hear shutdown
+/// signals exits cleanly rather than running unstoppable.
+async fn shutdown_signal() {
+    #[cfg(windows)]
+    {
+        let ctrl_break = async {
+            match tokio::signal::windows::ctrl_break() {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to listen for ctrl-break");
+                    std::future::pending::<()>().await
+                }
+            }
+        };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(e) = result {
+                    tracing::error!(error = %e, "failed to listen for ctrl-c");
+                }
+            }
+            () = ctrl_break => {}
+        }
+    }
+    #[cfg(not(windows))]
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        tracing::error!(error = %e, "failed to listen for ctrl-c");
+    }
 }
 
 /// Mirror structs so the CLI's JSON shape is explicit and stable.
