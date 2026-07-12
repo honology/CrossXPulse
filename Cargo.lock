@@ -983,6 +983,16 @@ dependencies = [
 [[package]]
 name = "pulse-query"
 version = "0.1.0"
+dependencies = [
+ "pulse-model",
+ "pulse-proto",
+ "pulse-storage",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
 
 [[package]]
 name = "pulse-storage"
