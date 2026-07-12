@@ -1,8 +1,7 @@
 //! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and a
 //! debug range-query client (`query`).
 
-mod auth;
-mod config;
+use pulse_collector::{auth, config};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
