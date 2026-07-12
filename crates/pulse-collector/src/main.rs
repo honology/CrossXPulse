@@ -17,7 +17,7 @@ use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
 use pulse_proto::pulse::v1::{Aggregation, RangeQueryRequest};
 use pulse_query::PulseQueryService;
-use pulse_storage::{SqliteStorage, Storage};
+use pulse_storage::SqliteStorage;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::service::interceptor::InterceptedService;
 use tracing_subscriber::EnvFilter;
@@ -192,11 +192,12 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
         query_bind = %cfg.query_bind,
         "pulse-collector ready"
     );
-    let (otlp_result, query_result) = tokio::join!(otlp_server, query_server);
-    otlp_result.context("OTLP server failed")?;
-    query_result.context("query server failed")?;
-
-    storage.flush()?;
+    pulse_collector::serve::join_servers_and_flush(
+        async { otlp_server.await.context("OTLP server failed") },
+        async { query_server.await.context("query server failed") },
+        storage.as_ref(),
+    )
+    .await?;
     tracing::info!("storage flushed; exiting");
     Ok(())
 }

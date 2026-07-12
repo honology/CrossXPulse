@@ -1,5 +1,7 @@
-//! Library surface of the collector binary: config resolution and the
-//! bearer-auth interceptor, shared with the integration tests.
+//! Library surface of the collector binary: config resolution, the
+//! bearer-auth interceptor, and serving glue, shared with the integration
+//! tests.
 
 pub mod auth;
 pub mod config;
+pub mod serve;
