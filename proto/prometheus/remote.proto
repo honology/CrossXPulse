@@ -1,0 +1,32 @@
+// Minimal vendored subset of the Prometheus remote-write 1.0 protocol
+// (https://github.com/prometheus/prometheus/blob/main/prompb/remote.proto and
+// types.proto), reduced to exactly what the collector's /api/v1/write
+// receiver consumes: WriteRequest -> TimeSeries -> Label/Sample. Exemplars,
+// histograms, metadata, and the read protocol are deliberately not vendored
+// (out of ingest scope, plan M4).
+syntax = "proto3";
+package prometheus;
+
+message WriteRequest {
+  repeated TimeSeries timeseries = 1;
+  // Field 2 is reserved upstream; field 3 carries MetricMetadata we ignore.
+  reserved 2, 3;
+}
+
+message TimeSeries {
+  repeated Label labels = 1;
+  repeated Sample samples = 2;
+  // Exemplars (3) and native histograms (4) are out of ingest scope.
+  reserved 3, 4;
+}
+
+message Label {
+  string name = 1;
+  string value = 2;
+}
+
+message Sample {
+  double value = 1;
+  // Milliseconds since Unix epoch.
+  int64 timestamp = 2;
+}
