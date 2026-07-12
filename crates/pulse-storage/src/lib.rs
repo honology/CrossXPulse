@@ -103,6 +103,17 @@ pub trait Storage: Send + Sync + 'static {
     /// Delivery is at-least-once (agent WAL replay), so implementations must
     /// collapse rows identical in every field to a single stored record.
     fn write_logs(&self, node_id: &str, rows: Vec<LogRow>) -> Result<(), StorageError>;
+    /// Write all per-node log batches of one ingest request.
+    ///
+    /// Implementations should override this to commit or reject the whole
+    /// set atomically (spec section 8: never partial-write a request); the
+    /// default forwards per node and offers no such guarantee.
+    fn write_logs_multi(&self, batches: Vec<(String, Vec<LogRow>)>) -> Result<(), StorageError> {
+        for (node_id, rows) in batches {
+            self.write_logs(&node_id, rows)?;
+        }
+        Ok(())
+    }
     /// Query matching log records newest-first.
     fn query_logs(
         &self,

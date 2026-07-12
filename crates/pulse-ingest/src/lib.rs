@@ -68,14 +68,11 @@ impl<S: Storage> LogsService for OtlpLogsService<S> {
             Status::invalid_argument(error.to_string())
         })?;
         let storage = Arc::clone(&self.storage);
-        let written = tokio::task::spawn_blocking(move || {
-            for (node_id, rows) in batches {
-                storage.write_logs(&node_id, rows)?;
-            }
-            Ok::<(), StorageError>(())
-        })
-        .await
-        .map_err(|error| Status::internal(format!("storage write task failed: {error}")))?;
+        // One storage call for the whole request: it commits or rejects
+        // atomically, never partial-writes earlier nodes (spec section 8).
+        let written = tokio::task::spawn_blocking(move || storage.write_logs_multi(batches))
+            .await
+            .map_err(|error| Status::internal(format!("storage write task failed: {error}")))?;
         match written {
             Ok(()) => Ok(Response::new(ExportLogsServiceResponse::default())),
             Err(StorageError::InvalidParams(message)) => Err(Status::invalid_argument(message)),

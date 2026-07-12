@@ -268,34 +268,55 @@ impl Storage for SqliteStorage {
     }
 
     fn write_logs(&self, node_id: &str, rows: Vec<LogRow>) -> Result<(), StorageError> {
-        if node_id.is_empty() {
-            return Err(StorageError::InvalidParams(
-                "log node_id must not be empty".into(),
-            ));
+        self.write_logs_multi(vec![(node_id.to_owned(), rows)])
+    }
+
+    fn write_logs_multi(&self, batches: Vec<(String, Vec<LogRow>)>) -> Result<(), StorageError> {
+        // Validate every batch before touching SQL or tail state, so a bad
+        // node id can never partial-write earlier batches (spec section 8).
+        for (node_id, _) in &batches {
+            if node_id.is_empty() {
+                return Err(StorageError::InvalidParams(
+                    "log node_id must not be empty".into(),
+                ));
+            }
         }
-        if rows.is_empty() {
+        if batches.iter().all(|(_, rows)| rows.is_empty()) {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
         let mut log_tails = self.lock_log_tails()?;
         let tx = conn.transaction()?;
         let now_ms = system_now_ms();
-        let mut tail = log_tails.get(node_id).cloned().unwrap_or(LogTailState {
-            rows: Vec::new(),
-            started_at_ms: now_ms,
-        });
-        tail.rows.extend(rows);
-        sort_and_dedup_log_rows(&mut tail.rows);
-        while tail.rows.len() >= SEAL_LOG_RECORDS {
-            insert_log_chunk(&tx, node_id, &tail.rows[..SEAL_LOG_RECORDS])?;
-            tail.rows.drain(..SEAL_LOG_RECORDS);
-            tail.started_at_ms = now_ms;
+        // Stage tail updates; the live map is only mutated after commit.
+        let mut staged: HashMap<String, LogTailState> = HashMap::new();
+        for (node_id, rows) in batches {
+            if rows.is_empty() {
+                continue;
+            }
+            let mut tail = staged
+                .remove(&node_id)
+                .or_else(|| log_tails.get(&node_id).cloned())
+                .unwrap_or(LogTailState {
+                    rows: Vec::new(),
+                    started_at_ms: now_ms,
+                });
+            tail.rows.extend(rows);
+            sort_and_dedup_log_rows(&mut tail.rows);
+            while tail.rows.len() >= SEAL_LOG_RECORDS {
+                insert_log_chunk(&tx, &node_id, &tail.rows[..SEAL_LOG_RECORDS])?;
+                tail.rows.drain(..SEAL_LOG_RECORDS);
+                tail.started_at_ms = now_ms;
+            }
+            staged.insert(node_id, tail);
         }
         tx.commit()?;
-        if tail.rows.is_empty() {
-            log_tails.remove(node_id);
-        } else {
-            log_tails.insert(node_id.to_owned(), tail);
+        for (node_id, tail) in staged {
+            if tail.rows.is_empty() {
+                log_tails.remove(&node_id);
+            } else {
+                log_tails.insert(node_id, tail);
+            }
         }
         Ok(())
     }

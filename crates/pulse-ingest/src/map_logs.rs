@@ -16,6 +16,10 @@ use crate::map::NODE_ID_LABEL;
 pub enum LogMapError {
     #[error("resource logs are missing required attribute 'crossx.node.id'")]
     MissingNodeId,
+    #[error("resource attribute 'crossx.node.id' must not be empty")]
+    EmptyNodeId,
+    #[error("log record carries neither time_unix_nano nor observed_time_unix_nano")]
+    MissingTimestamp,
     #[error("unsupported attribute value kind for key '{key}'")]
     BadAttribute { key: String },
     #[error("unsupported log body value kind")]
@@ -42,6 +46,11 @@ pub fn map_logs_request(
             .get(NODE_ID_LABEL)
             .cloned()
             .ok_or(LogMapError::MissingNodeId)?;
+        if node_id.is_empty() {
+            // Storage rejects "" as a node id; catching it here keeps the
+            // never-partial-write promise cheap to uphold downstream.
+            return Err(LogMapError::EmptyNodeId);
+        }
         let batch_index = match node_indexes.get(&node_id) {
             Some(index) => *index,
             None => {
@@ -56,8 +65,19 @@ pub fn map_logs_request(
             for record in &scope_logs.log_records {
                 let mut attrs = resource_values.clone();
                 attrs.extend(attrs_to_strings(&record.attributes)?);
+                // OTLP: time_unix_nano == 0 means "unknown"; fall back to
+                // the observed time, and reject records with neither — a
+                // ts of 0 would be unqueryable and purged on the next
+                // retention pass despite being acked.
+                let time_unix_nano = match record.time_unix_nano {
+                    0 => match record.observed_time_unix_nano {
+                        0 => return Err(LogMapError::MissingTimestamp),
+                        observed => observed,
+                    },
+                    time => time,
+                };
                 batches[batch_index].1.push(LogRow {
-                    ts_ms: (record.time_unix_nano / 1_000_000) as i64,
+                    ts_ms: (time_unix_nano / 1_000_000) as i64,
                     severity: record.severity_number,
                     body: record
                         .body
@@ -172,5 +192,62 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, LogMapError::MissingNodeId));
+    }
+
+    // A misprovisioned agent can expand its node id env var to "": such a
+    // batch must reject at mapping time, before any node's rows are written,
+    // instead of failing inside storage after earlier nodes committed.
+    #[test]
+    fn empty_resource_node_id_rejects_complete_request() {
+        let error = map_logs_request(&request(
+            vec![attr(
+                NODE_ID_LABEL,
+                any_value::Value::StringValue("".into()),
+            )],
+            LogRecord {
+                time_unix_nano: 2_500_000_000,
+                ..Default::default()
+            },
+        ))
+        .unwrap_err();
+
+        assert!(matches!(error, LogMapError::EmptyNodeId));
+    }
+
+    // OTLP defines time_unix_nano == 0 as "unknown"; sources like a filelog
+    // receiver without a timestamp parser then carry the observed time.
+    #[test]
+    fn zero_record_time_falls_back_to_observed_time() {
+        let mapped = map_logs_request(&request(
+            vec![attr(
+                NODE_ID_LABEL,
+                any_value::Value::StringValue("n1".into()),
+            )],
+            LogRecord {
+                time_unix_nano: 0,
+                observed_time_unix_nano: 3_000_000_000,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+        assert_eq!(mapped[0].1[0].ts_ms, 3_000);
+    }
+
+    // With both timestamps unknown the row would be stored at ts 0: never
+    // matched by realistic query windows and purged by the next retention
+    // pass — reject instead of mis-storing acknowledged data.
+    #[test]
+    fn record_without_any_timestamp_rejects_complete_request() {
+        let error = map_logs_request(&request(
+            vec![attr(
+                NODE_ID_LABEL,
+                any_value::Value::StringValue("n1".into()),
+            )],
+            LogRecord::default(),
+        ))
+        .unwrap_err();
+
+        assert!(matches!(error, LogMapError::MissingTimestamp));
     }
 }

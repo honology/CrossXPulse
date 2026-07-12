@@ -699,6 +699,44 @@ fn replaying_a_log_batch_that_already_sealed_into_a_chunk_does_not_duplicate() {
 }
 
 #[test]
+fn write_logs_multi_stores_every_node_of_one_request() {
+    let (_dir, storage) = open_tmp();
+
+    storage
+        .write_logs_multi(vec![
+            ("n1".to_owned(), vec![log_row(1_000, 9, "from n1")]),
+            ("n2".to_owned(), vec![log_row(2_000, 9, "from n2")]),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        storage.query_logs("n1", 0, 10_000, 0, "", 10).unwrap(),
+        vec![log_row(1_000, 9, "from n1")]
+    );
+    assert_eq!(
+        storage.query_logs("n2", 0, 10_000, 0, "", 10).unwrap(),
+        vec![log_row(2_000, 9, "from n2")]
+    );
+}
+
+// Spec section 8: a rejected request must never partial-write. A bad node id
+// anywhere in the request must leave every other node's rows unstored.
+#[test]
+fn write_logs_multi_with_an_invalid_node_id_stores_nothing() {
+    let (_dir, storage) = open_tmp();
+
+    let error = storage
+        .write_logs_multi(vec![
+            ("n1".to_owned(), vec![log_row(1_000, 9, "valid batch")]),
+            (String::new(), vec![log_row(2_000, 9, "invalid batch")]),
+        ])
+        .unwrap_err();
+
+    assert!(matches!(error, StorageError::InvalidParams(_)));
+    assert_eq!(storage.query_logs("n1", 0, 10_000, 0, "", 10).unwrap(), []);
+}
+
+#[test]
 fn query_logs_returns_newest_first_and_honors_limit() {
     let (_dir, storage) = open_tmp();
     storage

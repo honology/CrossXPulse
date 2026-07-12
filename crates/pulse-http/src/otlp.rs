@@ -15,7 +15,7 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
 use prost::Message;
-use pulse_storage::{Storage, StorageError};
+use pulse_storage::Storage;
 
 use crate::error::ApiError;
 use crate::{AppState, run_blocking};
@@ -54,13 +54,9 @@ pub async fn export_logs<S: Storage>(
         ApiError::BadData(e.to_string())
     })?;
     let storage = Arc::clone(&state.storage);
-    run_blocking(move || {
-        for (node_id, rows) in batches {
-            storage.write_logs(&node_id, rows)?;
-        }
-        Ok::<(), StorageError>(())
-    })
-    .await?;
+    // One storage call for the whole request: it commits or rejects
+    // atomically, never partial-writes earlier nodes (spec section 8).
+    run_blocking(move || storage.write_logs_multi(batches)).await?;
     Ok(protobuf_response(
         ExportLogsServiceResponse::default().encode_to_vec(),
     ))
