@@ -156,7 +156,12 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut otlp_shutdown = shutdown_rx.clone();
-    let mut query_shutdown = shutdown_rx;
+    let mut query_shutdown = shutdown_rx.clone();
+    let maintenance = pulse_collector::serve::spawn_maintenance(
+        Arc::clone(&storage),
+        cfg.retention.clone(),
+        shutdown_rx,
+    );
 
     let otlp_server = tonic::transport::Server::builder()
         .add_service(InterceptedService::new(
@@ -179,10 +184,11 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
             let _ = query_shutdown.changed().await;
         });
 
+    let signal_shutdown_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!("shutdown signal received");
-        let _ = shutdown_tx.send(true);
+        let _ = signal_shutdown_tx.send(true);
     });
 
     tracing::info!(
@@ -190,12 +196,19 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
         query_bind = %cfg.query_bind,
         "pulse-collector ready"
     );
-    pulse_collector::serve::join_servers_and_flush(
+    let serve_result = pulse_collector::serve::join_servers_and_flush(
         async { otlp_server.await.context("OTLP server failed") },
         async { query_server.await.context("query server failed") },
         storage.as_ref(),
     )
-    .await?;
+    .await;
+    let _ = shutdown_tx.send(true);
+    for task in maintenance {
+        if let Err(error) = task.await {
+            tracing::error!(%error, "maintenance task join failed");
+        }
+    }
+    serve_result?;
     tracing::info!("storage flushed; exiting");
     Ok(())
 }

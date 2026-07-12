@@ -2,9 +2,16 @@
 
 use std::path::PathBuf;
 
+use pulse_storage::RetentionPolicy;
+
 pub const DEFAULT_OTLP_BIND: &str = "127.0.0.1:4317";
 pub const DEFAULT_QUERY_BIND: &str = "127.0.0.1:4600";
 pub const DEFAULT_DATA_DIR: &str = "./pulse-data";
+pub const DEFAULT_RETENTION_RAW: &str = "7d";
+pub const DEFAULT_RETENTION_TIER_1M: &str = "30d";
+pub const DEFAULT_RETENTION_TIER_15M: &str = "90d";
+pub const DEFAULT_RETENTION_TIER_1H: &str = "365d";
+pub const DEFAULT_RETENTION_LOGS: &str = "14d";
 
 /// Fully resolved collector configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +20,7 @@ pub struct CollectorConfig {
     pub query_bind: String,
     pub data_dir: PathBuf,
     pub auth_token: Option<String>,
+    pub retention: RetentionPolicy,
 }
 
 /// CLI flag overrides (highest precedence).
@@ -31,6 +39,16 @@ struct PartialConfig {
     query_bind: Option<String>,
     data_dir: Option<PathBuf>,
     auth_token: Option<String>,
+    retention: Option<PartialRetention>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialRetention {
+    raw: Option<String>,
+    tier_1m: Option<String>,
+    tier_15m: Option<String>,
+    tier_1h: Option<String>,
+    logs: Option<String>,
 }
 
 /// Resolve the effective config from layered sources. `env_lookup` is
@@ -46,6 +64,12 @@ pub fn resolve(
     };
     let layer = |flag: Option<String>, env_key: &str, toml_value: Option<String>, default: &str| {
         flag.or_else(|| env_lookup(env_key))
+            .or(toml_value)
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let retention = file.retention.unwrap_or_default();
+    let retention_value = |env_key: &str, toml_value: Option<String>, default: &str| {
+        env_lookup(env_key)
             .or(toml_value)
             .unwrap_or_else(|| default.to_owned())
     };
@@ -74,7 +98,83 @@ pub fn resolve(
             .or_else(|| env_lookup("PULSE_AUTH_TOKEN"))
             .or(file.auth_token)
             .filter(|t| !t.is_empty()),
+        retention: RetentionPolicy {
+            raw_ttl_ms: parse_duration_ms(
+                "retention.raw",
+                &retention_value("PULSE_RETENTION_RAW", retention.raw, DEFAULT_RETENTION_RAW),
+            )?,
+            tier1_ttl_ms: parse_duration_ms(
+                "retention.tier_1m",
+                &retention_value(
+                    "PULSE_RETENTION_TIER_1M",
+                    retention.tier_1m,
+                    DEFAULT_RETENTION_TIER_1M,
+                ),
+            )?,
+            tier2_ttl_ms: parse_duration_ms(
+                "retention.tier_15m",
+                &retention_value(
+                    "PULSE_RETENTION_TIER_15M",
+                    retention.tier_15m,
+                    DEFAULT_RETENTION_TIER_15M,
+                ),
+            )?,
+            tier3_ttl_ms: parse_duration_ms(
+                "retention.tier_1h",
+                &retention_value(
+                    "PULSE_RETENTION_TIER_1H",
+                    retention.tier_1h,
+                    DEFAULT_RETENTION_TIER_1H,
+                ),
+            )?,
+            logs_ttl_ms: parse_duration_ms(
+                "retention.logs",
+                &retention_value(
+                    "PULSE_RETENTION_LOGS",
+                    retention.logs,
+                    DEFAULT_RETENTION_LOGS,
+                ),
+            )?,
+        },
     })
+}
+
+fn parse_duration_ms(name: &str, value: &str) -> anyhow::Result<i64> {
+    let mut total = 0_u128;
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let digit_count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_count == 0 {
+            anyhow::bail!("invalid duration for {name}: {value}");
+        }
+        let amount: u128 = rest[..digit_count]
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid duration for {name}: {value}: {error}"))?;
+        rest = &rest[digit_count..];
+        let unit_count = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if unit_count == 0 {
+            anyhow::bail!("invalid duration for {name}: {value}");
+        }
+        let multiplier = match &rest[..unit_count] {
+            "ms" | "millisecond" | "milliseconds" => 1_u128,
+            "s" | "second" | "seconds" => 1_000,
+            "m" | "minute" | "minutes" => 60 * 1_000,
+            "h" | "hour" | "hours" => 60 * 60 * 1_000,
+            "d" | "day" | "days" => 24 * 60 * 60 * 1_000,
+            "w" | "week" | "weeks" => 7 * 24 * 60 * 60 * 1_000,
+            _ => anyhow::bail!("invalid duration for {name}: {value}"),
+        };
+        total = total
+            .checked_add(amount.checked_mul(multiplier).ok_or_else(|| {
+                anyhow::anyhow!("duration for {name} exceeds i64 milliseconds: {value}")
+            })?)
+            .ok_or_else(|| {
+                anyhow::anyhow!("duration for {name} exceeds i64 milliseconds: {value}")
+            })?;
+        rest = rest[unit_count..].trim_start();
+    }
+    i64::try_from(total)
+        .map_err(|error| anyhow::anyhow!("duration for {name} is out of range: {value}: {error}"))
 }
 
 #[cfg(test)]
@@ -92,6 +192,11 @@ mod tests {
         assert_eq!(cfg.query_bind, DEFAULT_QUERY_BIND);
         assert_eq!(cfg.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(cfg.auth_token, None);
+        assert_eq!(cfg.retention.raw_ttl_ms, 7 * 24 * 60 * 60 * 1_000);
+        assert_eq!(cfg.retention.tier1_ttl_ms, 30 * 24 * 60 * 60 * 1_000);
+        assert_eq!(cfg.retention.tier2_ttl_ms, 90 * 24 * 60 * 60 * 1_000);
+        assert_eq!(cfg.retention.tier3_ttl_ms, 365 * 24 * 60 * 60 * 1_000);
+        assert_eq!(cfg.retention.logs_ttl_ms, 14 * 24 * 60 * 60 * 1_000);
     }
 
     #[test]
@@ -138,5 +243,35 @@ mod tests {
     #[test]
     fn malformed_toml_is_an_error() {
         assert!(resolve(Some("not = [valid"), &no_env, &CliOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn retention_toml_uses_humantime_strings() {
+        let cfg = resolve(
+            Some(
+                r#"
+                [retention]
+                raw = "1h"
+                tier_1m = "2h"
+                tier_15m = "3h"
+                tier_1h = "4h"
+                logs = "5h"
+                "#,
+            ),
+            &no_env,
+            &CliOverrides::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.retention,
+            RetentionPolicy {
+                raw_ttl_ms: 3_600_000,
+                tier1_ttl_ms: 7_200_000,
+                tier2_ttl_ms: 10_800_000,
+                tier3_ttl_ms: 14_400_000,
+                logs_ttl_ms: 18_000_000,
+            }
+        );
     }
 }
