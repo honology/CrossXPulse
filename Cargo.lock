@@ -1329,6 +1329,7 @@ dependencies = [
  "pulse-storage",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "snap",
  "tempfile",
  "thiserror",
