@@ -8,6 +8,7 @@ license.workspace = true
 pulse-model = { workspace = true }
 pulse-storage = { workspace = true }
 pulse-proto = { workspace = true }
+pulse-ingest = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

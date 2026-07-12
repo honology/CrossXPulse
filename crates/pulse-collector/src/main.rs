@@ -1,7 +1,7 @@
 //! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and
 //! debug clients for range queries (`query`) and log queries (`logs`).
 
-use pulse_collector::{auth, config, relay_ingest};
+use pulse_collector::{admin, auth, config, relay_ingest, tenants};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,9 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
+use pulse_ingest::{QuotaGate, TenantContext};
+use pulse_proto::pulse::v1::pulse_admin_client::PulseAdminClient;
+use pulse_proto::pulse::v1::pulse_admin_server::PulseAdminServer;
 use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
 use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
-use pulse_proto::pulse::v1::{Aggregation, LogQueryRequest, RangeQueryRequest};
+use pulse_proto::pulse::v1::{
+    Aggregation, CreateTenantRequest, DeleteTenantRequest, ListTenantsRequest, LogQueryRequest,
+    RangeQueryRequest, RotateTokenRequest, SetQuotasRequest, TenantQuotas,
+};
 use pulse_query::PulseQueryService;
 use pulse_storage::SqliteStorage;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -41,6 +47,8 @@ enum Command {
     Query(QueryArgs),
     /// Debug client: log-query a running collector, print JSON records.
     Logs(LogsArgs),
+    /// Provision and manage tenants through the separate admin API.
+    Admin(AdminArgs),
 }
 
 #[derive(clap::Args)]
@@ -63,6 +71,50 @@ struct ServeArgs {
     /// Require `authorization: Bearer <token>` on both servers.
     #[arg(long)]
     auth_token: Option<String>,
+    /// Enable managed multi-tenant mode.
+    #[arg(long)]
+    multi_tenant: bool,
+    /// Separate pulse.v1.PulseAdmin bind address (off when omitted).
+    #[arg(long)]
+    admin_bind: Option<String>,
+    /// Mandatory bearer token for the admin listener.
+    #[arg(long)]
+    admin_token: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AdminArgs {
+    #[arg(long, default_value = "127.0.0.1:4700")]
+    addr: String,
+    #[arg(long)]
+    admin_token: String,
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum AdminCommand {
+    Create {
+        id: String,
+    },
+    Rotate {
+        id: String,
+    },
+    Delete {
+        id: String,
+        #[arg(long)]
+        purge: bool,
+    },
+    List,
+    SetQuotas {
+        id: String,
+        #[arg(long)]
+        max_series: u64,
+        #[arg(long)]
+        points_per_sec: u64,
+        #[arg(long)]
+        log_bytes_per_sec: u64,
+    },
 }
 
 #[derive(clap::Args)]
@@ -158,6 +210,9 @@ async fn main() -> anyhow::Result<ExitCode> {
                 http_bind: args.http_bind,
                 data_dir: args.data_dir,
                 auth_token: args.auth_token,
+                multi_tenant: args.multi_tenant.then_some(true),
+                admin_bind: args.admin_bind,
+                admin_token: args.admin_token,
             };
             let cfg =
                 config::resolve(toml_text.as_deref(), &|key| std::env::var(key).ok(), &flags)?;
@@ -166,13 +221,22 @@ async fn main() -> anyhow::Result<ExitCode> {
         }
         Command::Query(args) => run_query(args).await,
         Command::Logs(args) => run_logs_query(args).await,
+        Command::Admin(args) => run_admin(args).await,
     }
 }
 
 async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
+    if cfg.multi_tenant {
+        return run_multi_tenant_serve(cfg).await;
+    }
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("failed to create data dir {}", cfg.data_dir.display()))?;
     let storage = Arc::new(SqliteStorage::open(&cfg.data_dir.join("pulse.sqlite"))?);
+    let _default_tenant = TenantContext {
+        id: Arc::from("default"),
+        storage: Arc::clone(&storage),
+        quota: QuotaGate::new(cfg.quotas),
+    };
     let auth = BearerAuth::new(cfg.auth_token.clone());
 
     // Bind all listeners before announcing readiness so the ready line
@@ -266,6 +330,158 @@ async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
     }
     serve_result?;
     tracing::info!("storage flushed; exiting");
+    Ok(())
+}
+
+async fn run_multi_tenant_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("failed to create data dir {}", cfg.data_dir.display()))?;
+    let registry = Arc::new(tenants::TenantRegistry::load(
+        cfg.data_dir.clone(),
+        cfg.quotas,
+    )?);
+    // Service structs retain their source-compatible fallback field. Managed
+    // interceptors always attach a resolved tenant before dispatch, so this
+    // in-memory handle can never receive managed data and creates no DB file.
+    let fallback_path = PathBuf::from(":memory:");
+    let fallback = Arc::new(SqliteStorage::open(&fallback_path)?);
+    let tenant_auth = auth::TenantAuth::new(Arc::clone(&registry));
+
+    let otlp_listener = tokio::net::TcpListener::bind(&cfg.otlp_bind)
+        .await
+        .with_context(|| format!("failed to bind OTLP listener on {}", cfg.otlp_bind))?;
+    let query_listener = tokio::net::TcpListener::bind(&cfg.query_bind)
+        .await
+        .with_context(|| format!("failed to bind query listener on {}", cfg.query_bind))?;
+    let http_listener = tokio::net::TcpListener::bind(&cfg.http_bind)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener on {}", cfg.http_bind))?;
+    let admin_listener = match cfg.admin_bind.as_deref() {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("failed to bind admin listener on {bind}"))?,
+        ),
+        None => None,
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut otlp_shutdown = shutdown_rx.clone();
+    let mut query_shutdown = shutdown_rx.clone();
+    let mut http_shutdown = shutdown_rx.clone();
+    let mut admin_shutdown = shutdown_rx.clone();
+    let maintenance = pulse_collector::serve::spawn_tenant_maintenance(
+        Arc::clone(&registry),
+        cfg.retention.clone(),
+        shutdown_rx.clone(),
+    );
+
+    let otlp_server = relay_ingest::serve_otlp_incoming(
+        Arc::clone(&fallback),
+        tenant_auth.clone(),
+        TcpListenerStream::new(otlp_listener),
+        async move {
+            let _ = otlp_shutdown.changed().await;
+        },
+    );
+    let query_server = tonic::transport::Server::builder()
+        .add_service(InterceptedService::new(
+            PulseQueryServer::new(PulseQueryService {
+                storage: Arc::clone(&fallback),
+            }),
+            tenant_auth.clone(),
+        ))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(query_listener), async move {
+            let _ = query_shutdown.changed().await;
+        });
+    let resolver_registry = Arc::clone(&registry);
+    let resolver: Arc<pulse_http::TenantResolver<SqliteStorage>> = Arc::new(move |authorization| {
+        resolver_registry
+            .resolve_bearer(authorization)
+            .map_err(|error| error.to_string())
+    });
+    let http_server = axum::serve(http_listener, pulse_http::tenant_router(resolver))
+        .with_graceful_shutdown(async move {
+            let _ = http_shutdown.changed().await;
+        });
+
+    let admin_registry = Arc::clone(&registry);
+    let admin_token = cfg.admin_token.clone();
+    let admin_server = async move {
+        let Some(listener) = admin_listener else {
+            std::future::pending::<()>().await;
+            return Ok::<(), anyhow::Error>(());
+        };
+        let token = admin_token.context("admin_token missing for configured admin listener")?;
+        tonic::transport::Server::builder()
+            .add_service(InterceptedService::new(
+                PulseAdminServer::new(admin::PulseAdminService {
+                    registry: admin_registry,
+                }),
+                admin::AdminAuth::new(token),
+            ))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = admin_shutdown.changed().await;
+            })
+            .await
+            .context("admin server failed")
+    };
+
+    let signal_shutdown_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received");
+        let _ = signal_shutdown_tx.send(true);
+    });
+
+    tracing::info!(
+        otlp_bind = %cfg.otlp_bind,
+        query_bind = %cfg.query_bind,
+        http_bind = %cfg.http_bind,
+        admin_bind = ?cfg.admin_bind,
+        multi_tenant = true,
+        "pulse-collector ready"
+    );
+    let relay_enabled = cfg.relay.enabled;
+    let relay_server = relay_ingest::run(
+        cfg.relay,
+        Arc::clone(&fallback),
+        tenant_auth,
+        shutdown_rx.clone(),
+    );
+    let serve_result = pulse_collector::serve::join_servers_and_flush(
+        async {
+            if relay_enabled {
+                tokio::try_join!(
+                    async { otlp_server.await.context("OTLP server failed") },
+                    relay_server
+                )?;
+                Ok(())
+            } else {
+                otlp_server.await.context("OTLP server failed")
+            }
+        },
+        async {
+            tokio::try_join!(
+                async { query_server.await.context("query server failed") },
+                admin_server
+            )?;
+            Ok(())
+        },
+        async { http_server.await.context("HTTP server failed") },
+        fallback.as_ref(),
+    )
+    .await;
+    let registry_flush = registry.flush_all();
+    let _ = shutdown_tx.send(true);
+    for task in maintenance {
+        if let Err(error) = task.await {
+            tracing::error!(%error, "maintenance task join failed");
+        }
+    }
+    serve_result?;
+    registry_flush?;
+    tracing::info!("all open tenant storages flushed; exiting");
     Ok(())
 }
 
@@ -437,4 +653,93 @@ async fn run_logs_query(args: LogsArgs) -> anyhow::Result<ExitCode> {
     } else {
         Ok(ExitCode::SUCCESS)
     }
+}
+
+async fn run_admin(args: AdminArgs) -> anyhow::Result<ExitCode> {
+    let mut client = PulseAdminClient::connect(format!("http://{}", args.addr))
+        .await
+        .with_context(|| format!("failed to connect to admin API at {}", args.addr))?;
+    let token = Some(args.admin_token.as_str());
+    let output = match args.command {
+        AdminCommand::Create { id } => {
+            let response = client
+                .create_tenant(authorized_request(CreateTenantRequest { id }, token)?)
+                .await?
+                .into_inner();
+            serde_json::json!({ "id": response.id, "token": response.token })
+        }
+        AdminCommand::Rotate { id } => {
+            let response = client
+                .rotate_token(authorized_request(RotateTokenRequest { id }, token)?)
+                .await?
+                .into_inner();
+            serde_json::json!({ "id": response.id, "token": response.token })
+        }
+        AdminCommand::Delete { id, purge } => {
+            client
+                .delete_tenant(authorized_request(
+                    DeleteTenantRequest {
+                        id: id.clone(),
+                        purge,
+                    },
+                    token,
+                )?)
+                .await?;
+            serde_json::json!({ "id": id, "deleted": true, "purged": purge })
+        }
+        AdminCommand::List => {
+            let response = client
+                .list_tenants(authorized_request(ListTenantsRequest {}, token)?)
+                .await?
+                .into_inner();
+            let tenants: Vec<_> = response
+                .tenants
+                .into_iter()
+                .map(|tenant| {
+                    let quotas = tenant.quotas.unwrap_or_default();
+                    serde_json::json!({
+                        "id": tenant.id,
+                        "quotas": {
+                            "max_series": quotas.max_series,
+                            "points_per_sec": quotas.points_per_sec,
+                            "log_bytes_per_sec": quotas.log_bytes_per_sec,
+                        }
+                    })
+                })
+                .collect();
+            serde_json::json!({ "tenants": tenants })
+        }
+        AdminCommand::SetQuotas {
+            id,
+            max_series,
+            points_per_sec,
+            log_bytes_per_sec,
+        } => {
+            let response = client
+                .set_quotas(authorized_request(
+                    SetQuotasRequest {
+                        id,
+                        quotas: Some(TenantQuotas {
+                            max_series,
+                            points_per_sec,
+                            log_bytes_per_sec,
+                        }),
+                    },
+                    token,
+                )?)
+                .await?
+                .into_inner();
+            let quotas = response.quotas.unwrap_or_default();
+            serde_json::json!({
+                "id": response.id,
+                "quotas": {
+                    "max_series": quotas.max_series,
+                    "points_per_sec": quotas.points_per_sec,
+                    "log_bytes_per_sec": quotas.log_bytes_per_sec,
+                }
+            })
+        }
+    };
+    println!("{}", serde_json::to_string(&output)?);
+    Ok(ExitCode::SUCCESS)
 }

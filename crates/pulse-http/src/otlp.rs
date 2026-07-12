@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use opentelemetry_proto::tonic::collector::logs::v1::{
@@ -15,15 +15,17 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
 use prost::Message;
+use pulse_ingest::{IngestError, TenantContext};
 use pulse_storage::Storage;
 
 use crate::error::ApiError;
-use crate::{AppState, run_blocking};
+use crate::{AppState, request_storage, run_ingest_blocking};
 
 const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 
 pub async fn export_metrics<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -34,8 +36,13 @@ pub async fn export_metrics<S: Storage>(
         tracing::warn!(error = %e, "rejecting OTLP/HTTP metrics export");
         ApiError::BadData(e.to_string())
     })?;
-    let storage = Arc::clone(&state.storage);
-    run_blocking(move || storage.write(batch)).await?;
+    let tenant = tenant.map(|value| value.0);
+    let storage = request_storage(&state, tenant.as_ref())?;
+    run_ingest_blocking(move || match tenant {
+        Some(tenant) => tenant.quota.write_metrics(storage.as_ref(), batch),
+        None => storage.write(batch).map_err(IngestError::from),
+    })
+    .await?;
     Ok(protobuf_response(
         ExportMetricsServiceResponse::default().encode_to_vec(),
     ))
@@ -43,6 +50,7 @@ pub async fn export_metrics<S: Storage>(
 
 pub async fn export_logs<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -53,10 +61,15 @@ pub async fn export_logs<S: Storage>(
         tracing::warn!(error = %e, "rejecting OTLP/HTTP logs export");
         ApiError::BadData(e.to_string())
     })?;
-    let storage = Arc::clone(&state.storage);
+    let tenant = tenant.map(|value| value.0);
+    let storage = request_storage(&state, tenant.as_ref())?;
     // One storage call for the whole request: it commits or rejects
     // atomically, never partial-writes earlier nodes (spec section 8).
-    run_blocking(move || storage.write_logs_multi(batches)).await?;
+    run_ingest_blocking(move || match tenant {
+        Some(tenant) => tenant.quota.write_logs(storage.as_ref(), batches),
+        None => storage.write_logs_multi(batches).map_err(IngestError::from),
+    })
+    .await?;
     Ok(protobuf_response(
         ExportLogsServiceResponse::default().encode_to_vec(),
     ))

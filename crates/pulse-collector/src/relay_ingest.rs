@@ -18,10 +18,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::server::Connected;
 
-use crate::auth::BearerAuth;
 use crate::config::RelayConfig;
 
 const INITIAL_RETRY: Duration = Duration::from_secs(1);
@@ -94,9 +94,9 @@ impl<T> Connected for IncomingPipe<T> {
 }
 
 /// Serve the collector's standard OTLP services over any stream of pipes.
-pub async fn serve_otlp_incoming<I, IO, IE, F>(
+pub async fn serve_otlp_incoming<I, IO, IE, F, A>(
     storage: Arc<SqliteStorage>,
-    auth: BearerAuth,
+    auth: A,
     incoming: I,
     shutdown: F,
 ) -> Result<(), tonic::transport::Error>
@@ -105,6 +105,7 @@ where
     IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
     IE: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Future<Output = ()>,
+    A: Interceptor + Clone + Send + Sync + 'static,
 {
     tonic::transport::Server::builder()
         .add_service(InterceptedService::new(
@@ -122,12 +123,15 @@ where
 }
 
 /// Run the relay peer lifecycle and the dedicated OTLP incoming server.
-pub async fn run(
+pub async fn run<A>(
     cfg: RelayConfig,
     storage: Arc<SqliteStorage>,
-    auth: BearerAuth,
+    auth: A,
     shutdown: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    A: Interceptor + Clone + Send + Sync + 'static,
+{
     let peer_config = load_peer_config(&cfg)?;
     let (pipe_tx, pipe_rx) = mpsc::channel(PIPE_CHANNEL_CAPACITY);
     let mut server_shutdown = shutdown.clone();
@@ -327,6 +331,7 @@ mod tests {
     use tower::service_fn;
 
     use super::*;
+    use crate::auth::BearerAuth;
 
     #[tokio::test]
     async fn incoming_duplex_pipe_accepts_otlp_export_into_sqlite() {

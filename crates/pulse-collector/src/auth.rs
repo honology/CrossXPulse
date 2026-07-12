@@ -4,6 +4,10 @@
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
 
+use std::sync::Arc;
+
+use crate::tenants::TenantRegistry;
+
 /// Interceptor that requires `authorization: Bearer <token>` metadata when a
 /// token is configured, and passes everything through when it is not.
 #[derive(Debug, Clone)]
@@ -34,6 +38,38 @@ impl Interceptor for BearerAuth {
                 "missing or invalid bearer token in authorization metadata",
             )),
         }
+    }
+}
+
+/// Managed-home auth: resolve the bearer token to a server-owned tenant
+/// context and attach it to the request. Request payloads are never consulted.
+#[derive(Clone)]
+pub struct TenantAuth {
+    registry: Arc<TenantRegistry>,
+}
+
+impl TenantAuth {
+    pub fn new(registry: Arc<TenantRegistry>) -> Self {
+        Self { registry }
+    }
+}
+
+impl Interceptor for TenantAuth {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        let tenant = self
+            .registry
+            .resolve_bearer(authorization)
+            .map_err(|error| {
+                tracing::error!(%error, "tenant resolution failed");
+                Status::internal("tenant resolution failed")
+            })?
+            .ok_or_else(|| Status::unauthenticated("missing or invalid tenant bearer token"))?;
+        request.extensions_mut().insert(tenant);
+        Ok(request)
     }
 }
 

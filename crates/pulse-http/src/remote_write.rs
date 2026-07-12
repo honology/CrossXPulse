@@ -12,16 +12,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use prost::Message;
+use pulse_ingest::{IngestError, TenantContext};
 use pulse_model::{Labels, Point, SeriesKey, SeriesPoints, SeriesType};
 use pulse_proto::prometheus::WriteRequest;
 use pulse_storage::Storage;
 
 use crate::error::ApiError;
 use crate::otlp::require_protobuf;
-use crate::{AppState, run_blocking};
+use crate::{AppState, request_storage, run_ingest_blocking};
 
 /// The remote-write spelling of the mandatory node join key.
 pub const REMOTE_NODE_ID_LABEL: &str = "crossx_node_id";
@@ -33,6 +34,7 @@ const NAME_LABEL: &str = "__name__";
 
 pub async fn write<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
@@ -43,11 +45,16 @@ pub async fn write<S: Storage>(
     let request = WriteRequest::decode(raw.as_slice())
         .map_err(|e| ApiError::BadData(format!("invalid remote-write protobuf: {e}")))?;
     let batch = map_write_request(&request)?;
-    let storage = Arc::clone(&state.storage);
+    let tenant = tenant.map(|value| value.0);
+    let storage = request_storage(&state, tenant.as_ref())?;
     // A kind conflict against an already-registered series surfaces as
     // InvalidParams -> 400, and the storage write validates every series
     // before buffering anything (never partial-write).
-    run_blocking(move || storage.write(batch)).await?;
+    run_ingest_blocking(move || match tenant {
+        Some(tenant) => tenant.quota.write_metrics(storage.as_ref(), batch),
+        None => storage.write(batch).map_err(IngestError::from),
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

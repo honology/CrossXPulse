@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use pulse_ingest::QuotaConfig;
 use pulse_storage::RetentionPolicy;
 
 pub const DEFAULT_OTLP_BIND: &str = "127.0.0.1:4317";
@@ -51,6 +52,10 @@ pub struct CollectorConfig {
     pub http_bind: String,
     pub data_dir: PathBuf,
     pub auth_token: Option<String>,
+    pub multi_tenant: bool,
+    pub admin_bind: Option<String>,
+    pub admin_token: Option<String>,
+    pub quotas: QuotaConfig,
     pub retention: RetentionPolicy,
     pub relay: RelayConfig,
 }
@@ -63,6 +68,9 @@ pub struct CliOverrides {
     pub http_bind: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub auth_token: Option<String>,
+    pub multi_tenant: Option<bool>,
+    pub admin_bind: Option<String>,
+    pub admin_token: Option<String>,
 }
 
 /// Optional fields as they appear in the TOML config file.
@@ -73,8 +81,18 @@ struct PartialConfig {
     http_bind: Option<String>,
     data_dir: Option<PathBuf>,
     auth_token: Option<String>,
+    multi_tenant: Option<bool>,
+    admin_bind: Option<String>,
+    admin_token: Option<String>,
+    tenants: Option<PartialTenants>,
+    quotas: Option<QuotaConfig>,
     retention: Option<PartialRetention>,
     relay: Option<PartialRelay>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialTenants {
+    multi_tenant: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -115,11 +133,34 @@ pub fn resolve(
     };
     let retention = file.retention.unwrap_or_default();
     let relay = file.relay.unwrap_or_default();
+    let tenants = file.tenants.unwrap_or_default();
     let retention_value = |env_key: &str, toml_value: Option<String>, default: &str| {
         env_lookup(env_key)
             .or(toml_value)
             .unwrap_or_else(|| default.to_owned())
     };
+    let admin_bind = flags
+        .admin_bind
+        .clone()
+        .or_else(|| env_lookup("PULSE_ADMIN_BIND"))
+        .or(file.admin_bind)
+        .filter(|value| !value.is_empty());
+    let admin_token = flags
+        .admin_token
+        .clone()
+        .or_else(|| env_lookup("PULSE_ADMIN_TOKEN"))
+        .or(file.admin_token)
+        .filter(|value| !value.is_empty());
+    let multi_tenant = match flags.multi_tenant {
+        Some(value) => value,
+        None => match env_lookup("PULSE_MULTI_TENANT") {
+            Some(value) => parse_bool("multi_tenant", &value)?,
+            None => file.multi_tenant.or(tenants.multi_tenant).unwrap_or(false),
+        },
+    };
+    if admin_bind.is_some() && admin_token.is_none() {
+        anyhow::bail!("admin_token is required when admin_bind is configured");
+    }
     Ok(CollectorConfig {
         otlp_bind: layer(
             flags.otlp_bind.clone(),
@@ -151,6 +192,10 @@ pub fn resolve(
             .or_else(|| env_lookup("PULSE_AUTH_TOKEN"))
             .or(file.auth_token)
             .filter(|t| !t.is_empty()),
+        multi_tenant,
+        admin_bind,
+        admin_token,
+        quotas: file.quotas.unwrap_or_default(),
         retention: RetentionPolicy {
             raw_ttl_ms: parse_duration_ms(
                 "retention.raw",
@@ -295,6 +340,10 @@ mod tests {
         assert_eq!(cfg.http_bind, DEFAULT_HTTP_BIND);
         assert_eq!(cfg.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(cfg.auth_token, None);
+        assert!(!cfg.multi_tenant);
+        assert_eq!(cfg.admin_bind, None);
+        assert_eq!(cfg.admin_token, None);
+        assert_eq!(cfg.quotas, QuotaConfig::default());
         assert_eq!(cfg.retention.raw_ttl_ms, 7 * 24 * 60 * 60 * 1_000);
         assert_eq!(cfg.retention.tier1_ttl_ms, 30 * 24 * 60 * 60 * 1_000);
         assert_eq!(cfg.retention.tier2_ttl_ms, 90 * 24 * 60 * 60 * 1_000);

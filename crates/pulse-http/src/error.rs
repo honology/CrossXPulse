@@ -19,6 +19,8 @@ pub enum ApiError {
     #[error("missing or invalid bearer token in authorization header")]
     Unauthorized,
     #[error("{0}")]
+    Quota(String),
+    #[error("{0}")]
     UnsupportedMediaType(String),
     #[error("{0}")]
     Internal(String),
@@ -45,6 +47,7 @@ impl IntoResponse for ApiError {
             Self::BadData(_) => (StatusCode::BAD_REQUEST, "bad_data"),
             Self::Unsupported(_) => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported"),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::Quota(_) => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
             Self::UnsupportedMediaType(_) => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }

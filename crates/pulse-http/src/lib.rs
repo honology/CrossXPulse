@@ -22,25 +22,45 @@ use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use pulse_ingest::IngestError;
+use pulse_ingest::TenantContext;
 use pulse_query::promql::PromqlEngine;
 use pulse_storage::{Storage, StorageError};
 
 /// Shared state behind every HTTP route.
 pub struct AppState<S: Storage> {
-    storage: Arc<S>,
-    engine: PromqlEngine<S>,
+    storage: Option<Arc<S>>,
     /// Pre-formatted `Bearer <token>` header value when auth is configured.
     expected_auth: Option<String>,
+    resolver: Option<Arc<TenantResolver<S>>>,
 }
+
+pub type TenantResolver<S> =
+    dyn Fn(Option<&str>) -> Result<Option<TenantContext<S>>, String> + Send + Sync;
 
 /// Build the collector's HTTP router. When `auth_token` is set, every route
 /// requires `Authorization: Bearer <token>`.
 pub fn router<S: Storage>(storage: Arc<S>, auth_token: Option<String>) -> Router {
     let state = Arc::new(AppState {
-        engine: PromqlEngine::new(Arc::clone(&storage)),
-        storage,
+        storage: Some(storage),
         expected_auth: auth_token.map(|token| format!("Bearer {token}")),
+        resolver: None,
     });
+    routes(state)
+}
+
+/// Build a managed-home router. Every route resolves a tenant solely from
+/// the Authorization header and receives the resolved context as an extension.
+pub fn tenant_router<S: Storage>(resolver: Arc<TenantResolver<S>>) -> Router {
+    let state = Arc::new(AppState {
+        storage: None,
+        expected_auth: None,
+        resolver: Some(resolver),
+    });
+    routes(state)
+}
+
+fn routes<S: Storage>(state: Arc<AppState<S>>) -> Router {
     Router::new()
         .route("/v1/metrics", post(otlp::export_metrics::<S>))
         .route("/v1/logs", post(otlp::export_logs::<S>))
@@ -78,19 +98,47 @@ pub fn router<S: Storage>(storage: Arc<S>, auth_token: Option<String>) -> Router
 /// token guards all routes when configured).
 async fn bearer_auth<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if let Some(expected) = &state.expected_auth {
-        let presented = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok());
-        if presented != Some(expected.as_str()) {
-            return ApiError::Unauthorized.into_response();
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if let Some(resolver) = &state.resolver {
+        match resolver(presented) {
+            Ok(Some(tenant)) => {
+                request.extensions_mut().insert(tenant);
+            }
+            Ok(None) => return ApiError::Unauthorized.into_response(),
+            Err(error) => {
+                tracing::error!(%error, "HTTP tenant resolution failed");
+                return ApiError::Internal("tenant resolution failed".into()).into_response();
+            }
         }
+    } else if let Some(expected) = &state.expected_auth
+        && presented != Some(expected.as_str())
+    {
+        return ApiError::Unauthorized.into_response();
     }
     next.run(request).await
+}
+
+fn request_storage<S: Storage>(
+    state: &AppState<S>,
+    tenant: Option<&TenantContext<S>>,
+) -> Result<Arc<S>, ApiError> {
+    tenant
+        .map(|tenant| Arc::clone(&tenant.storage))
+        .or_else(|| state.storage.as_ref().map(Arc::clone))
+        .ok_or_else(|| ApiError::Internal("resolved tenant context is missing".into()))
+}
+
+fn request_engine<S: Storage>(
+    state: &AppState<S>,
+    tenant: Option<&TenantContext<S>>,
+) -> Result<PromqlEngine<S>, ApiError> {
+    Ok(PromqlEngine::new(request_storage(state, tenant)?))
 }
 
 /// Run a synchronous storage call off the async workers and translate
@@ -106,6 +154,24 @@ where
         .map_err(|e| match e {
             StorageError::InvalidParams(message) => ApiError::BadData(message),
             other => {
+                tracing::error!(error = %other, "storage operation failed");
+                ApiError::Internal(other.to_string())
+            }
+        })
+}
+
+async fn run_ingest_blocking(
+    job: impl FnOnce() -> Result<(), IngestError> + Send + 'static,
+) -> Result<(), ApiError> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|error| ApiError::Internal(format!("storage task failed: {error}")))?
+        .map_err(|error| match error {
+            IngestError::Quota(error) => ApiError::Quota(error.to_string()),
+            IngestError::Storage(StorageError::InvalidParams(message)) => {
+                ApiError::BadData(message)
+            }
+            IngestError::Storage(other) => {
                 tracing::error!(error = %other, "storage operation failed");
                 ApiError::Internal(other.to_string())
             }

@@ -6,6 +6,7 @@ pub mod promql;
 
 use std::sync::Arc;
 
+use pulse_ingest::TenantContext;
 use pulse_model::{Labels, SeriesType};
 use pulse_proto::pulse::v1::pulse_query_server::PulseQuery;
 use pulse_proto::pulse::v1::{
@@ -26,6 +27,10 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
         &self,
         request: Request<RangeQueryRequest>,
     ) -> Result<Response<RangeQueryResponse>, Status> {
+        let storage = request.extensions().get::<TenantContext<S>>().map_or_else(
+            || Arc::clone(&self.storage),
+            |tenant| Arc::clone(&tenant.storage),
+        );
         let req = request.into_inner();
         if req.end_ms <= req.start_ms {
             return Err(Status::invalid_argument(
@@ -41,7 +46,6 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
             agg: translate_agg(req.agg, req.step_ms)?,
         };
 
-        let storage = Arc::clone(&self.storage);
         let frames = run_blocking(move || storage.range_query(&params)).await?;
         Ok(Response::new(RangeQueryResponse {
             frames: frames
@@ -66,8 +70,11 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
         &self,
         request: Request<ListSeriesRequest>,
     ) -> Result<Response<ListSeriesResponse>, Status> {
+        let storage = request.extensions().get::<TenantContext<S>>().map_or_else(
+            || Arc::clone(&self.storage),
+            |tenant| Arc::clone(&tenant.storage),
+        );
         let matchers: Labels = request.into_inner().label_matchers.into_iter().collect();
-        let storage = Arc::clone(&self.storage);
         let infos = run_blocking(move || storage.list_series_info(&matchers)).await?;
         Ok(Response::new(ListSeriesResponse {
             series: infos
@@ -88,6 +95,10 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
         &self,
         request: Request<LogQueryRequest>,
     ) -> Result<Response<LogQueryResponse>, Status> {
+        let storage = request.extensions().get::<TenantContext<S>>().map_or_else(
+            || Arc::clone(&self.storage),
+            |tenant| Arc::clone(&tenant.storage),
+        );
         let request = request.into_inner();
         if request.end_ms <= request.start_ms {
             return Err(Status::invalid_argument(
@@ -95,7 +106,6 @@ impl<S: Storage> PulseQuery for PulseQueryService<S> {
             ));
         }
         let limit = normalize_log_limit(request.limit);
-        let storage = Arc::clone(&self.storage);
         let rows = run_blocking(move || {
             storage.query_logs(
                 &request.node_id,

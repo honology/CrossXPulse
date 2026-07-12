@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
+use pulse_ingest::TenantContext;
 use pulse_model::SeriesKey;
 use pulse_query::promql::{PromMatrix, PromSample, PromValue, SeriesSelector};
 use pulse_storage::Storage;
@@ -16,13 +17,14 @@ use serde_json::{Value, json};
 
 use crate::error::ApiError;
 use crate::params::Params;
-use crate::{AppState, run_blocking};
+use crate::{AppState, request_engine, request_storage, run_blocking};
 
 /// `__name__` is how the metric name travels in Prometheus label maps.
 const NAME_LABEL: &str = "__name__";
 
 pub async fn query<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     params: Params,
 ) -> Result<Json<Value>, ApiError> {
     let promql = params.require("query")?.to_owned();
@@ -30,7 +32,8 @@ pub async fn query<S: Storage>(
         Some(raw) => parse_time_ms("time", raw)?,
         None => system_now_ms()?,
     };
-    let value = tokio::task::spawn_blocking(move || state.engine.instant(&promql, t_ms))
+    let engine = request_engine(&state, tenant.as_ref().map(|value| &value.0))?;
+    let value = tokio::task::spawn_blocking(move || engine.instant(&promql, t_ms))
         .await
         .map_err(|e| ApiError::Internal(format!("query task failed: {e}")))??;
     Ok(Json(success(instant_result(value))))
@@ -38,14 +41,16 @@ pub async fn query<S: Storage>(
 
 pub async fn query_range<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     params: Params,
 ) -> Result<Json<Value>, ApiError> {
     let promql = params.require("query")?.to_owned();
     let start_ms = parse_time_ms("start", params.require("start")?)?;
     let end_ms = parse_time_ms("end", params.require("end")?)?;
     let step_ms = parse_step_ms(params.require("step")?)?;
+    let engine = request_engine(&state, tenant.as_ref().map(|value| &value.0))?;
     let matrix =
-        tokio::task::spawn_blocking(move || state.engine.range(&promql, start_ms, end_ms, step_ms))
+        tokio::task::spawn_blocking(move || engine.range(&promql, start_ms, end_ms, step_ms))
             .await
             .map_err(|e| ApiError::Internal(format!("query task failed: {e}")))??;
     Ok(Json(success(matrix_result(matrix))))
@@ -56,23 +61,27 @@ pub async fn query_range<S: Storage>(
 /// v1 (documented in the README).
 pub async fn series<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     params: Params,
 ) -> Result<Json<Value>, ApiError> {
     let selectors = parse_matchers(&params)?;
     if selectors.is_empty() {
         return Err(ApiError::BadData("no match[] parameter provided".into()));
     }
-    let keys = matched_series(&state, selectors).await?;
+    let storage = request_storage(&state, tenant.as_ref().map(|value| &value.0))?;
+    let keys = matched_series(storage, selectors).await?;
     let data: Vec<Value> = keys.iter().map(labels_with_name).collect();
     Ok(Json(success(json!(data))))
 }
 
 pub async fn labels<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     params: Params,
 ) -> Result<Json<Value>, ApiError> {
     let selectors = parse_matchers(&params)?;
-    let keys = matched_series(&state, selectors).await?;
+    let storage = request_storage(&state, tenant.as_ref().map(|value| &value.0))?;
+    let keys = matched_series(storage, selectors).await?;
     let mut names = BTreeSet::new();
     for key in &keys {
         names.insert(NAME_LABEL.to_owned());
@@ -83,11 +92,13 @@ pub async fn labels<S: Storage>(
 
 pub async fn label_values<S: Storage>(
     State(state): State<Arc<AppState<S>>>,
+    tenant: Option<Extension<TenantContext<S>>>,
     Path(name): Path<String>,
     params: Params,
 ) -> Result<Json<Value>, ApiError> {
     let selectors = parse_matchers(&params)?;
-    let keys = matched_series(&state, selectors).await?;
+    let storage = request_storage(&state, tenant.as_ref().map(|value| &value.0))?;
+    let keys = matched_series(storage, selectors).await?;
     let values: BTreeSet<&str> = keys
         .iter()
         .filter_map(|key| {
@@ -119,10 +130,9 @@ pub async fn buildinfo() -> Json<Value> {
 /// All series matching any selector (union), or every series when no
 /// selector is given (only `labels`/`label values` allow that).
 async fn matched_series<S: Storage>(
-    state: &Arc<AppState<S>>,
+    storage: Arc<S>,
     selectors: Vec<SeriesSelector>,
 ) -> Result<Vec<SeriesKey>, ApiError> {
-    let storage = Arc::clone(&state.storage);
     run_blocking(move || {
         let all = storage.list_series(&pulse_model::Labels::new())?;
         Ok(all

@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pulse_storage::{RetentionPolicy, Storage};
 
+use crate::tenants::TenantRegistry;
+
 const MATERIALIZE_INTERVAL: Duration = Duration::from_secs(60);
 const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -24,6 +26,91 @@ pub fn spawn_maintenance<S: Storage>(
         run_purger(storage, policy, shutdown).await;
     });
     [materialize, purge]
+}
+
+/// Managed-home maintenance. Each tick snapshots every currently open
+/// tenant, so tenants opened after startup participate without restarting.
+pub fn spawn_tenant_maintenance(
+    registry: Arc<TenantRegistry>,
+    policy: RetentionPolicy,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> [tokio::task::JoinHandle<()>; 2] {
+    let materialize_registry = Arc::clone(&registry);
+    let materialize_shutdown = shutdown.clone();
+    let materialize = tokio::spawn(async move {
+        run_tenant_materializer(materialize_registry, materialize_shutdown).await;
+    });
+    let purge = tokio::spawn(async move {
+        run_tenant_purger(registry, policy, shutdown).await;
+    });
+    [materialize, purge]
+}
+
+/// Run one complete managed maintenance pass over the current open set.
+/// Returns the number of tenant storages visited.
+pub fn maintain_open_tenants(
+    registry: &TenantRegistry,
+    policy: &RetentionPolicy,
+    now_ms: i64,
+) -> anyhow::Result<usize> {
+    let tenants = registry.open_contexts()?;
+    for tenant in &tenants {
+        tenant.storage.materialize_rollups(now_ms)?;
+        let stats = tenant.storage.purge(now_ms, policy)?;
+        tracing::info!(tenant = %tenant.id, ?stats, "tenant maintenance complete");
+    }
+    Ok(tenants.len())
+}
+
+async fn run_tenant_materializer(
+    registry: Arc<TenantRegistry>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(MATERIALIZE_INTERVAL);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let registry = Arc::clone(&registry);
+                run_maintenance_job(move || {
+                    let now = unix_now_ms()?;
+                    for tenant in registry.open_contexts()? {
+                        tenant.storage.materialize_rollups(now)?;
+                    }
+                    Ok(())
+                }, "tenant rollup materialization").await;
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+        }
+    }
+}
+
+async fn run_tenant_purger(
+    registry: Arc<TenantRegistry>,
+    policy: RetentionPolicy,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(PURGE_INTERVAL);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let registry = Arc::clone(&registry);
+                let policy = policy.clone();
+                run_maintenance_job(move || {
+                    let now = unix_now_ms()?;
+                    for tenant in registry.open_contexts()? {
+                        let stats = tenant.storage.purge(now, &policy)?;
+                        tracing::info!(tenant = %tenant.id, ?stats, "retention purge complete");
+                    }
+                    Ok(())
+                }, "tenant retention purge").await;
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+        }
+    }
 }
 
 async fn run_materializer<S: Storage>(

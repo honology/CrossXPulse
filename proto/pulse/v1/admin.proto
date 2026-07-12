@@ -1,0 +1,28 @@
+syntax = "proto3";
+package pulse.v1;
+option go_package = "crossxclient-go/pkg/services/telemetry/pulsepb;pulsepb";
+
+service PulseAdmin {
+  rpc CreateTenant(CreateTenantRequest) returns (TenantTokenResponse);
+  rpc RotateToken(RotateTokenRequest) returns (TenantTokenResponse);
+  rpc DeleteTenant(DeleteTenantRequest) returns (DeleteTenantResponse);
+  rpc ListTenants(ListTenantsRequest) returns (ListTenantsResponse);
+  rpc SetQuotas(SetQuotasRequest) returns (TenantInfo);
+}
+
+message TenantQuotas {
+  uint64 max_series = 1;
+  uint64 points_per_sec = 2;
+  uint64 log_bytes_per_sec = 3;
+}
+
+message CreateTenantRequest { string id = 1; }
+message RotateTokenRequest { string id = 1; }
+message DeleteTenantRequest { string id = 1; bool purge = 2; }
+message ListTenantsRequest {}
+message SetQuotasRequest { string id = 1; TenantQuotas quotas = 2; }
+
+message TenantTokenResponse { string id = 1; string token = 2; }
+message DeleteTenantResponse {}
+message TenantInfo { string id = 1; TenantQuotas quotas = 2; }
+message ListTenantsResponse { repeated TenantInfo tenants = 1; }
