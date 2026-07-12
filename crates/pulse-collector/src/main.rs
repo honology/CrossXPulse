@@ -1,1 +1,268 @@
-fn main() {}
+//! pulse-collector binary: OTLP ingest + PulseQuery servers (`serve`) and a
+//! debug range-query client (`query`).
+
+mod auth;
+mod config;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use clap::Parser;
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
+use pulse_ingest::OtlpMetricsService;
+use pulse_proto::pulse::v1::pulse_query_client::PulseQueryClient;
+use pulse_proto::pulse::v1::pulse_query_server::PulseQueryServer;
+use pulse_proto::pulse::v1::{Aggregation, RangeQueryRequest};
+use pulse_query::PulseQueryService;
+use pulse_storage::{SqliteStorage, Storage};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::service::interceptor::InterceptedService;
+use tracing_subscriber::EnvFilter;
+
+use auth::BearerAuth;
+use config::{CliOverrides, CollectorConfig};
+
+#[derive(Parser)]
+#[command(
+    name = "pulse-collector",
+    about = "CrossXCloud observability collector"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Run the collector: OTLP/gRPC ingest + pulse.v1 query API.
+    Serve(ServeArgs),
+    /// Debug client: range-query a running collector, print JSON frames.
+    Query(QueryArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Path to a TOML config file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// OTLP/gRPC ingest bind address.
+    #[arg(long)]
+    otlp_bind: Option<String>,
+    /// pulse.v1 query API bind address.
+    #[arg(long)]
+    query_bind: Option<String>,
+    /// Directory for the SQLite database.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Require `authorization: Bearer <token>` on both servers.
+    #[arg(long)]
+    auth_token: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct QueryArgs {
+    /// Query API address of the running collector.
+    #[arg(long, default_value = "127.0.0.1:4600")]
+    addr: String,
+    /// Metric name, e.g. system.cpu.utilization.
+    #[arg(long)]
+    metric: String,
+    /// crossx.node.id label value to match.
+    #[arg(long)]
+    node: String,
+    /// Window: query the last N seconds.
+    #[arg(long, default_value_t = 300)]
+    last_secs: i64,
+    /// Step bucket size; 0 = raw samples.
+    #[arg(long, default_value_t = 0)]
+    step_ms: i64,
+    /// Aggregation (required when --step-ms > 0).
+    #[arg(long, value_enum)]
+    agg: Option<CliAgg>,
+    /// Bearer token, when the collector was started with one.
+    #[arg(long)]
+    auth_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliAgg {
+    Avg,
+    Min,
+    Max,
+    Sum,
+    Rate,
+}
+
+impl From<CliAgg> for Aggregation {
+    fn from(agg: CliAgg) -> Self {
+        match agg {
+            CliAgg::Avg => Aggregation::Avg,
+            CliAgg::Min => Aggregation::Min,
+            CliAgg::Max => Aggregation::Max,
+            CliAgg::Sum => Aggregation::Sum,
+            CliAgg::Rate => Aggregation::Rate,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<ExitCode> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    match Cli::parse().command {
+        Command::Serve(args) => {
+            let toml_text =
+                match &args.config {
+                    Some(path) => Some(std::fs::read_to_string(path).with_context(|| {
+                        format!("failed to read config file {}", path.display())
+                    })?),
+                    None => None,
+                };
+            let flags = CliOverrides {
+                otlp_bind: args.otlp_bind,
+                query_bind: args.query_bind,
+                data_dir: args.data_dir,
+                auth_token: args.auth_token,
+            };
+            let cfg =
+                config::resolve(toml_text.as_deref(), &|key| std::env::var(key).ok(), &flags)?;
+            run_serve(cfg).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Query(args) => run_query(args).await,
+    }
+}
+
+async fn run_serve(cfg: CollectorConfig) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("failed to create data dir {}", cfg.data_dir.display()))?;
+    let storage = Arc::new(SqliteStorage::open(&cfg.data_dir.join("pulse.sqlite"))?);
+    let auth = BearerAuth::new(cfg.auth_token.clone());
+
+    // Bind both listeners before announcing readiness so the ready line
+    // means both ports actually accept connections.
+    let otlp_listener = tokio::net::TcpListener::bind(&cfg.otlp_bind)
+        .await
+        .with_context(|| format!("failed to bind OTLP listener on {}", cfg.otlp_bind))?;
+    let query_listener = tokio::net::TcpListener::bind(&cfg.query_bind)
+        .await
+        .with_context(|| format!("failed to bind query listener on {}", cfg.query_bind))?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut otlp_shutdown = shutdown_rx.clone();
+    let mut query_shutdown = shutdown_rx;
+
+    let otlp_server = tonic::transport::Server::builder()
+        .add_service(InterceptedService::new(
+            MetricsServiceServer::new(OtlpMetricsService {
+                storage: Arc::clone(&storage),
+            }),
+            auth.clone(),
+        ))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(otlp_listener), async move {
+            let _ = otlp_shutdown.changed().await;
+        });
+    let query_server = tonic::transport::Server::builder()
+        .add_service(InterceptedService::new(
+            PulseQueryServer::new(PulseQueryService {
+                storage: Arc::clone(&storage),
+            }),
+            auth,
+        ))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(query_listener), async move {
+            let _ = query_shutdown.changed().await;
+        });
+
+    tokio::spawn(async move {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "failed to listen for ctrl-c");
+        }
+        tracing::info!("shutdown signal received");
+        let _ = shutdown_tx.send(true);
+    });
+
+    tracing::info!(
+        otlp_bind = %cfg.otlp_bind,
+        query_bind = %cfg.query_bind,
+        "pulse-collector ready"
+    );
+    let (otlp_result, query_result) = tokio::join!(otlp_server, query_server);
+    otlp_result.context("OTLP server failed")?;
+    query_result.context("query server failed")?;
+
+    storage.flush()?;
+    tracing::info!("storage flushed; exiting");
+    Ok(())
+}
+
+/// Mirror structs so the CLI's JSON shape is explicit and stable.
+#[derive(serde::Serialize)]
+struct JsonOutput {
+    frames: Vec<JsonFrame>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonFrame {
+    metric: String,
+    labels: std::collections::BTreeMap<String, String>,
+    samples: Vec<(i64, f64)>,
+}
+
+async fn run_query(args: QueryArgs) -> anyhow::Result<ExitCode> {
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before unix epoch")?
+            .as_millis(),
+    )
+    .context("system clock out of i64 millisecond range")?;
+
+    let inner = RangeQueryRequest {
+        metric: args.metric,
+        label_matchers: HashMap::from([("crossx.node.id".to_owned(), args.node)]),
+        start_ms: now_ms - args.last_secs * 1_000,
+        end_ms: now_ms,
+        step_ms: args.step_ms,
+        agg: args.agg.map(Aggregation::from).unwrap_or_default() as i32,
+    };
+    let mut request = tonic::Request::new(inner);
+    if let Some(token) = &args.auth_token {
+        let value = format!("Bearer {token}")
+            .parse()
+            .context("auth token is not valid metadata")?;
+        request.metadata_mut().insert("authorization", value);
+    }
+
+    let mut client = PulseQueryClient::connect(format!("http://{}", args.addr))
+        .await
+        .with_context(|| format!("failed to connect to collector at {}", args.addr))?;
+    let response = client.range_query(request).await?.into_inner();
+
+    let output = JsonOutput {
+        frames: response
+            .frames
+            .into_iter()
+            .map(|f| JsonFrame {
+                metric: f.metric,
+                labels: f.labels.into_iter().collect(),
+                samples: f.samples.into_iter().map(|s| (s.ts_ms, s.value)).collect(),
+            })
+            .collect(),
+    };
+    println!("{}", serde_json::to_string(&output)?);
+
+    // Exit 2 on empty frames so scripts can assert data presence (contract
+    // used by scripts/e2e-local.ps1).
+    if output.frames.is_empty() {
+        Ok(ExitCode::from(2))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
