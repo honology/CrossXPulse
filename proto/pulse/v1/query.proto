@@ -1,0 +1,33 @@
+syntax = "proto3";
+package pulse.v1;
+option go_package = "crossxclient-go/pkg/services/telemetry/pulsepb;pulsepb";
+
+service PulseQuery {
+  rpc RangeQuery(RangeQueryRequest) returns (RangeQueryResponse);
+  rpc ListSeries(ListSeriesRequest) returns (ListSeriesResponse);
+}
+
+enum Aggregation {
+  AGGREGATION_UNSPECIFIED = 0;
+  AGGREGATION_AVG = 1;
+  AGGREGATION_MIN = 2;
+  AGGREGATION_MAX = 3;
+  AGGREGATION_SUM = 4;
+  AGGREGATION_RATE = 5; // cumulative sums only; value is per-second
+}
+
+message RangeQueryRequest {
+  string metric = 1;                        // e.g. "system.cpu.utilization"
+  map<string, string> label_matchers = 2;   // exact match, ANDed; {"crossx.node.id": "..."}
+  int64 start_ms = 3;                       // inclusive
+  int64 end_ms = 4;                         // exclusive
+  int64 step_ms = 5;                        // 0 = raw samples
+  Aggregation agg = 6;                      // required when step_ms > 0
+}
+message Sample { int64 ts_ms = 1; double value = 2; }
+message SeriesFrame { string metric = 1; map<string, string> labels = 2; repeated Sample samples = 3; }
+message RangeQueryResponse { repeated SeriesFrame frames = 1; }
+
+message ListSeriesRequest { map<string, string> label_matchers = 1; }
+message SeriesInfo { string metric = 1; map<string, string> labels = 2; string type = 3; } // "gauge" | "cumulative"
+message ListSeriesResponse { repeated SeriesInfo series = 1; }
