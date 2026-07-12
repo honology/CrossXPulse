@@ -189,3 +189,48 @@ async fn log_query_returns_newest_first_with_filters_and_limit() {
     assert_eq!(response.records[0].ts_ms, 2_000);
     assert_eq!(response.records[0].attrs.get("source").unwrap(), "journald");
 }
+
+// Severity filtering must hold with no contains filter to lean on:
+// identical bodies mean only the severity predicate can produce this result.
+#[tokio::test]
+async fn log_query_min_severity_alone_filters_lower_severities() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::open(&dir.path().join("pulse.sqlite")).unwrap());
+    storage
+        .write_logs(
+            "n1",
+            (0..3)
+                .map(|index| LogRow {
+                    ts_ms: 1_000 + index * 1_000,
+                    severity: 5 + (index as i32) * 4,
+                    body: "same body".into(),
+                    attrs_json: "{}".into(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    let (port, _server) = serve_storage(storage).await;
+    let mut client = PulseQueryClient::connect(format!("http://127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let response = client
+        .log_query(LogQueryRequest {
+            node_id: "n1".into(),
+            start_ms: 0,
+            end_ms: 10_000,
+            min_severity: 13,
+            contains: String::new(),
+            limit: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let matched: Vec<(i64, i32)> = response
+        .records
+        .iter()
+        .map(|record| (record.ts_ms, record.severity))
+        .collect();
+    assert_eq!(matched, vec![(3_000, 13)]);
+}

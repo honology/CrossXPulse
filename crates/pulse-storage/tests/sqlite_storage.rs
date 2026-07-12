@@ -601,9 +601,26 @@ fn purge_deletes_expired_raw_and_each_rollup_tier_but_keeps_newer_rows() {
     let retained: i64 = conn
         .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
         .unwrap();
+    // "Keeps newer rows" must hold for rollups too: an over-eager purge
+    // (e.g. an always-true delete predicate) would zero these but still
+    // satisfy every expired==0 and stats>0 assertion above/below.
+    let retained_rollups: Vec<i64> = [(1, 60_000), (2, 900_000), (3, 3_600_000)]
+        .into_iter()
+        .map(|(tier, width): (i64, i64)| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM rollups WHERE tier = ?1 AND start_ms + ?2 > 0",
+                rusqlite::params![tier, width],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .collect();
 
     assert_eq!(expired, 0);
     assert!(retained > 0);
+    // 4h of 5s data fills every bucket; TTLs of 3h/2h/1h leave exactly
+    // 180 x 1m, 8 x 15m, and 1 x 1h unexpired rows.
+    assert_eq!(retained_rollups, vec![180, 8, 1]);
     assert!(stats.raw_chunks > 0);
     assert!(stats.tier1_rollups > 0);
     assert!(stats.tier2_rollups > 0);
@@ -696,6 +713,28 @@ fn replaying_a_log_batch_that_already_sealed_into_a_chunk_does_not_duplicate() {
 
     let rows = storage.query_logs("n1", 0, 1_000, 0, "", 2_000).unwrap();
     assert_eq!(rows.len(), 512);
+}
+
+// Every other severity test pairs min_severity with a contains filter whose
+// matches coincide with it; identical bodies isolate the severity predicate
+// so an inverted/deleted comparison cannot hide behind contains.
+#[test]
+fn min_severity_alone_excludes_every_lower_severity_row() {
+    let (_dir, storage) = open_tmp();
+    storage
+        .write_logs(
+            "n1",
+            vec![
+                log_row(1_000, 5, "same body"),
+                log_row(2_000, 9, "same body"),
+                log_row(3_000, 13, "same body"),
+            ],
+        )
+        .unwrap();
+
+    let rows = storage.query_logs("n1", 0, 10_000, 13, "", 100).unwrap();
+
+    assert_eq!(rows, vec![log_row(3_000, 13, "same body")]);
 }
 
 #[test]
