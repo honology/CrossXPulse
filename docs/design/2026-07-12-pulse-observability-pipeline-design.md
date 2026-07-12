@@ -1,8 +1,10 @@
 # crossx-pulse — Observability Pipeline Design
 
-- **Date**: 2026-07-12
+- **Date**: 2026-07-12 (amended same day: agent split into its own repo)
 - **Status**: Approved (design); implementation not started
-- **Deliverables**: `pulse-agent`, `pulse-collector` (one Rust workspace, OSS)
+- **Deliverables**: `pulse-collector` (this repo, Rust workspace, OSS) and
+  `crossx-agent` (separate repo, OSS) — the unified VM-side daemon that owns
+  the crossx-relay connection and ships telemetry
 - **First consumer**: CrossXClient's Monitor widget (`monitor.widget` node)
 
 ## 1. Problem & goals
@@ -28,7 +30,8 @@ Product decisions fixed during brainstorming:
    datasource). No lock-in in either direction: third-party OTel agents can
    feed our collector; our agent can feed any OTLP backend.
 5. **Own the storage core** (decision record below).
-6. **OSS**: the whole workspace is open source, like crossx-relay.
+6. **OSS**: both repos (`crossx-pulse`, `crossx-agent`) are open source,
+   like crossx-relay.
 
 Non-goals (v1): traces, per-process metrics, alerting, arbitrary third-party
 OTLP shapes (exotic histogram/delta-temporality inputs are rejected, not
@@ -68,22 +71,37 @@ touching the agent or CrossXClient.
 
 ```
 ┌─ VM (Hetzner/GCP/…) ─────────┐      ┌─ Collector home (a|b|c) ─────────────┐
-│  pulse-agent (Rust, ~5MB)    │      │  pulse-collector (Rust, ~15MB)       │
+│  crossx-agent (Rust, ~5MB)   │      │  pulse-collector (Rust, ~15MB)       │
 │  • host metrics (sysinfo/    │ OTLP │  • OTLP receiver (gRPC 4317,         │
 │    procfs/PDH, OTel system.*)│─────▶│    HTTP 4318; metrics + logs)        │
 │  • log tailing (files,       │      │  • storage engine (SQLite + chunks)  │
 │    journald)                 │      │  • rollup + retention engine         │
 │  • disk WAL + backfill       │      │  • query: pulse gRPC API             │
-└──────────────────────────────┘      │  •        Prometheus HTTP API subset │
-                                      └──────────────┬───────────────────────┘
-  Homes: (a) user's machine — spawned by CrossXClient │ gRPC
-         (b) self-hosted server                       ▼
-         (c) CrossXCloud-managed (paywalled)   CrossXClient (Go backend)
-                                               → webui bridge → Monitor widget
-  Local-mode transport: agent ──crossx-relay──▶ desktop-registered collector
+│  • crossx-relay registration │      │  •        Prometheus HTTP API subset │
+│    (owns conn + lifetime)    │      └──────────────┬───────────────────────┘
+└──────────────────────────────┘                     │ gRPC
+  Homes: (a) user's machine — spawned by CrossXClient▼
+         (b) self-hosted server                CrossXClient (Go backend)
+         (c) CrossXCloud-managed (paywalled)   → webui bridge → Monitor widget
+  Local-mode transport: agent registers at relay; collector dials through it
 ```
 
-### Workspace layout (one repo, `crossx-pulse`)
+### Repo split
+
+Two repos, no shared Rust crates — the contract between them is **OTLP plus
+the `crossx.node.id` resource-attribute convention**, nothing else:
+
+- **`crossx-pulse`** (this repo): the collector workspace.
+- **`crossx-agent`** (separate repo): the unified VM-side daemon. It owns the
+  crossx-relay connection and its lifetime — one persistent Ed25519-
+  authenticated registration per VM (reconnect/backoff/heartbeat), serving
+  multiplexed scopes: `telemetry` now, SSH/SFTP proxy streams later. This
+  fulfills crossx-relay's M2 ("production agent, own repo"). The Rust relay
+  protocol implementation (frame codec, pinned TLS, Ed25519 PoP, register/
+  serve + dial roles) lives here as a **library crate**; `pulse-collector`
+  consumes its dial role as a git dependency at M3.
+
+### Workspace layout (`crossx-pulse`)
 
 | Crate | Role |
 |---|---|
@@ -92,11 +110,15 @@ touching the agent or CrossXClient.
 | `pulse-storage` | storage engine trait + SQLite implementation (chunks, rollups, retention) |
 | `pulse-ingest` | OTLP receivers (tonic gRPC + axum HTTP), OTLP→model mapping, scoping/validation |
 | `pulse-query` | query planner over the storage trait; later hosts the PromQL subset executor |
-| `pulse-collector` | binary: config, homes, tenancy, auth, supervision glue |
-| `pulse-agent` | binary: collectors (metrics/logs), WAL, OTLP export client, relay transport |
-| `pulse-relay-client` | Rust implementation of crossx-relay's client role (M3) |
+| `pulse-collector` | binary: config, homes, tenancy, auth, supervision glue; relay dial transport (M3) |
 
-Separate release artifacts per binary; one CI.
+### Workspace layout (`crossx-agent`)
+
+| Crate | Role |
+|---|---|
+| `relay-rs` (name TBD) | Rust crossx-relay protocol library: codec, pinned TLS, Ed25519 PoP, register/serve + dial roles |
+| `agent-telemetry` | host-metric collectors (sysinfo/procfs/PDH), log tailing, WAL, OTLP export client |
+| `crossx-agent` | binary: config, relay registration + connection lifetime, scope router (telemetry now, SSH/SFTP later) |
 
 ## 4. Collector internals
 
@@ -165,7 +187,7 @@ Same binary; config selects:
 Multi-tenant guardrails (quotas, rate limits, per-tenant keys, provisioning
 API) are collector features behind the same binary, activated by config — M5.
 
-## 5. Agent internals (`pulse-agent`)
+## 5. Agent internals (`crossx-agent`, separate repo)
 
 - **Metrics**: `sysinfo` 0.39 (CPU per-core, memory/swap, disk usage+I/O,
   network rx/tx — Windows/macOS/Linux/FreeBSD) + `procfs` for Linux depth
@@ -187,27 +209,34 @@ API) are collector features behind the same binary, activated by config — M5.
 - **Config**: single TOML written at provision time: collector endpoint,
   transport mode, credential, `crossx.node.id`, collection interval,
   enabled collectors.
+- **Relay ownership**: the agent owns the crossx-relay connection and its
+  lifetime — one persistent registration per VM (Ed25519 sign-the-nonce,
+  pinned relay TLS, reconnect with backoff + jitter, per relay M0 agentkit
+  semantics), serving multiplexed scopes. Telemetry is the first scope;
+  SSH/SFTP proxy streams arrive later on the same connection and identity.
 
 ### Transport modes
 
 1. **Direct** (self-hosted/managed): OTLP over TLS to the collector's
    public endpoint, per-tenant/per-agent bearer token.
-2. **Relay** (local home, M3): the desktop collector **registers** with
-   crossx-relay as a target (Ed25519 vault identity, per relay M1
-   provisioning); the agent **dials** the relay, authenticates (sign the
-   per-connection challenge, pinned relay TLS), and carries OTLP over the
-   spliced stream. The relay is role-symmetric, so this reverses the SSH
-   direction (desktop-dials-VM) without protocol changes; OTLP keeps standard
-   push semantics. Requires `pulse-relay-client`: a Rust implementation of
-   the relay's client role per `crossx-relay/docs/protocol.md` (frame codec,
-   pinned TLS, Ed25519 PoP, yamux stream). Third-party OTel agents don't get
-   relay transport — they push directly to reachable collectors; relay mode
-   is a pulse-agent feature.
+2. **Relay** (local home, M3): the **agent registers** at the relay (native
+   relay direction — the same registration SSH/SFTP will use); the
+   **collector dials** through the relay (scope `telemetry`) for each node
+   in its configured set. The relay opens a proxy stream down the agent's
+   registered connection; the agent then runs its standard OTLP push client
+   *over that spliced pipe* — gRPC client/server roles are decoupled from
+   pipe initiation (tonic custom transports on both ends: collector serves
+   OTLP on connections yielded by its relay-dial pool; agent connects its
+   exporter over the provided stream). Collector re-dials on drop; the
+   agent's WAL covers gaps. Requires the relay protocol library from the
+   agent repo (dial role consumed by `pulse-collector` as a git dependency).
+   Third-party OTel agents don't get relay transport — they push directly to
+   reachable collectors; relay mode is a crossx-agent feature.
 
 ## 6. Provisioning & identity
 
 The compute node's existing `bootstrap` (cloud-init) field is the delivery
-vehicle: CrossXClient renders a snippet that installs `pulse-agent` and
+vehicle: CrossXClient renders a snippet that installs `crossx-agent` and
 writes its config — endpoint, credential, and **`crossx.node.id` = the canvas
 node's stable ID**. That resource attribute is the join key end to end:
 Monitor widget → `RangeQuery{node_id}` → series labeled at provision time.
@@ -262,10 +291,10 @@ keys registered at the relay; agent keys minted per-VM at provision time.
 
 ## 10. Phasing
 
-- **M0 — core round-trip**: workspace scaffold; `pulse-model` + storage
+- **M0 — core round-trip**: both repo scaffolds; `pulse-model` + storage
   engine (write path, chunks, range read); OTLP/gRPC ingest (scoped);
-  pulse gRPC `RangeQuery`; agent v0 (Linux, sysinfo metrics, direct
-  transport, no WAL); in-process E2E test.
+  pulse gRPC `RangeQuery`; crossx-agent v0 (Linux, sysinfo metrics, direct
+  transport, no WAL, no relay yet); cross-repo E2E test.
 - **M1 — Monitor widget lands**: Go telemetry service + controller +
   collector child-process supervision; frontend telemetry service + real
   widget hook; provisioning snippet in compute bootstrap. *(Product value
@@ -273,9 +302,10 @@ keys registered at the relay; agent keys minted per-VM at provision time.
 - **M2 — durability & shape**: agent WAL + backfill; rollup tiers +
   retention; logs pipeline (agent tailing → collector log store → LogQuery);
   Windows/macOS agent parity.
-- **M3 — relay transport**: `pulse-relay-client`; desktop collector relay
-  registration; key provisioning aligned with relay M1; private-VM + NAT
-  support.
+- **M3 — relay transport**: relay protocol library in the agent repo
+  (register/serve + dial roles); agent registration + connection-lifetime
+  ownership; collector dial pool consuming the lib's dial role; key
+  provisioning aligned with relay M1; private-VM + NAT support.
 - **M4 — open-standards query**: Prometheus HTTP API subset + scoped PromQL
   executor; Grafana datasource verification.
 - **M5 — managed home**: multi-tenant config, per-tenant auth/quotas/rate
