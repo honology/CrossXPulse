@@ -134,6 +134,10 @@ the `crossx.node.id` resource-attribute convention**, nothing else:
 - Known horizon: tonic entered maintenance mode 2026-05 (CNCF `grpc` crate is
   the successor). Migration surface is two service traits + one client —
   bounded, tracked, not urgent.
+- **Prometheus remote-write receiver (committed, lands with M4)**: plain
+  Prometheus/Grafana Alloy/vmagent can push to the collector without OTel.
+  Remote-write samples map into the same series model as OTLP — a second
+  front door, not a second pipeline.
 
 ### Storage engine (`pulse-storage`)
 
@@ -152,6 +156,11 @@ the `crossx.node.id` resource-attribute convention**, nothing else:
   Policy is config (per home / per tenant), enforcement is ours — this is the
   feature every vendor paywalls, and our managed tier's value must come from
   convenience, not from us gating it.
+- Backend seam: the storage engine is customizable behind the storage trait,
+  but the **default is local volume write** (one SQLite file per tenant on
+  disk) in every home. Alternative backends (object storage for the managed
+  home, or a heavier engine if scale breaks assumptions) plug in behind the
+  same trait without touching ingest or query.
 - Logs: time+node-partitioned zstd chunks, SQLite label index (node, unit,
   level, time range); FTS5 index when full-text search is promised. Brute
   decompress+scan answers "last hour, VM X, level=error" sub-second at our
@@ -170,7 +179,7 @@ the `crossx.node.id` resource-attribute convention**, nothing else:
   (Grafana probes it). Parser: GreptimeTeam `promql-parser` (Apache-2.0,
   tracks Prom v3.8 grammar). Executor: ours, scoped to what Grafana
   dashboards actually emit (selectors, `rate`/`irate`, `sum/avg/min/max by`).
-  Remote-read: skipped. Remote-write ingest: later bonus.
+  Remote-read: skipped. Remote-write ingest: committed (see Ingest above).
 
 ### Homes & tenancy
 
@@ -214,6 +223,12 @@ API) are collector features behind the same binary, activated by config — M5.
   pinned relay TLS, reconnect with backoff + jitter, per relay M0 agentkit
   semantics), serving multiplexed scopes. Telemetry is the first scope;
   SSH/SFTP proxy streams arrive later on the same connection and identity.
+- **Self-update (TODO, post-v1)**: the agent keeps itself current via a
+  cron-scheduled check that pins to the **latest production GitHub release**
+  (checksum/signature-verified download, atomic binary swap, health-checked
+  restart with rollback on failure). Decided direction, deliberately not
+  scheduled into a milestone yet; until it lands, bootstrap re-provisioning
+  is the update path.
 
 ### Transport modes
 
@@ -306,20 +321,20 @@ keys registered at the relay; agent keys minted per-VM at provision time.
   (register/serve + dial roles); agent registration + connection-lifetime
   ownership; collector dial pool consuming the lib's dial role; key
   provisioning aligned with relay M1; private-VM + NAT support.
-- **M4 — open-standards query**: Prometheus HTTP API subset + scoped PromQL
-  executor; Grafana datasource verification.
+- **M4 — open-standards surface**: Prometheus HTTP API subset + scoped
+  PromQL executor; Prometheus remote-write ingest; Grafana datasource
+  verification.
 - **M5 — managed home**: multi-tenant config, per-tenant auth/quotas/rate
   limits, tenant provisioning API, paywall plumbing (CrossXData/Appwrite
   side owns billing).
 
 ## 11. Open questions (deferred, non-blocking)
 
-- Agent auto-update channel (probably: CrossXClient re-runs bootstrap /
-  provider-native re-provision; no self-updater in v1).
 - Metrics the widget shows beyond CPU/RAM/traffic once real data exists
   (disk, load — UI decision, data is already collected).
-- Managed-home object-storage backend for SQLite files vs local volumes
-  (defer until M5 scale is known; storage trait keeps it open).
-- Whether `pulse-collector` also accepts Prometheus remote-write ingest
-  (would let plain Alloy/Prometheus push to us) — later bonus, not a
-  commitment.
+- When to schedule the agent self-update TODO (§5) into a milestone.
+
+Resolved since first draft: agent self-update → cron-pinned to latest prod
+GitHub release, TODO post-v1 (§5); Prometheus remote-write ingest →
+committed, M4 (§4); storage backend → customizable trait, defaults to local
+volume write (§4).
