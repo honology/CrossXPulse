@@ -285,7 +285,7 @@ impl Storage for SqliteStorage {
             started_at_ms: now_ms,
         });
         tail.rows.extend(rows);
-        tail.rows.sort_by_key(|row| row.ts_ms);
+        sort_and_dedup_log_rows(&mut tail.rows);
         while tail.rows.len() >= SEAL_LOG_RECORDS {
             insert_log_chunk(&tx, node_id, &tail.rows[..SEAL_LOG_RECORDS])?;
             tail.rows.drain(..SEAL_LOG_RECORDS);
@@ -330,7 +330,10 @@ impl Storage for SqliteStorage {
                 && row.severity >= min_severity
                 && (needle.is_empty() || row.body.to_lowercase().contains(&needle))
         });
-        rows.sort_by(|left, right| right.ts_ms.cmp(&left.ts_ms));
+        // Backstop dedup: replayed rows that landed in a differently-keyed
+        // chunk than their original delivery still collapse at read time.
+        sort_and_dedup_log_rows(&mut rows);
+        rows.reverse();
         rows.truncate(limit);
         Ok(rows)
     }
@@ -850,7 +853,7 @@ fn insert_log_chunk(
         None => Vec::new(),
     };
     merged.extend_from_slice(rows);
-    merged.sort_by_key(|row| row.ts_ms);
+    sort_and_dedup_log_rows(&mut merged);
     let Some(last) = merged.last() else {
         return Ok(());
     };
@@ -865,6 +868,24 @@ fn insert_log_chunk(
         params![node_id, first.ts_ms, last.ts_ms, merged.len() as i64, data],
     )?;
     Ok(())
+}
+
+// Log delivery is at-least-once (the agent's logs WAL replays unacked
+// batches, plan M2.C), so rows identical in every field collapse to one:
+// sorting by the full tuple makes duplicates adjacent for `dedup`. This is
+// the storage-side half of the Interaction contract ("replay can't
+// double-store") for logs; genuinely repeated identical lines within one
+// millisecond are indistinguishable from replays and also collapse.
+fn sort_and_dedup_log_rows(rows: &mut Vec<LogRow>) {
+    rows.sort_by(|left, right| {
+        (left.ts_ms, left.severity, &left.body, &left.attrs_json).cmp(&(
+            right.ts_ms,
+            right.severity,
+            &right.body,
+            &right.attrs_json,
+        ))
+    });
+    rows.dedup();
 }
 
 fn encode_log_rows(rows: &[LogRow]) -> Result<Vec<u8>, StorageError> {

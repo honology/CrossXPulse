@@ -657,6 +657,47 @@ fn query_logs_filters_severity_and_contains_case_insensitively() {
     assert_eq!(rows, vec![log_row(2_000, 9, "Disk ERROR detected")]);
 }
 
+// The agent's logs WAL replays batches at-least-once (plan M2.C); the
+// Interaction contract relies on storage-side dedup so replay can't
+// double-store.
+#[test]
+fn replaying_a_log_batch_into_the_tail_stores_and_returns_it_once() {
+    let (_dir, storage) = open_tmp();
+    let batch = vec![
+        log_row(1_000, 9, "boot complete"),
+        log_row(2_000, 13, "disk warning"),
+    ];
+
+    storage.write_logs("n1", batch.clone()).unwrap();
+    storage.write_logs("n1", batch.clone()).unwrap();
+
+    let rows = storage.query_logs("n1", 0, 10_000, 0, "", 100).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            log_row(2_000, 13, "disk warning"),
+            log_row(1_000, 9, "boot complete"),
+        ]
+    );
+}
+
+#[test]
+fn replaying_a_log_batch_that_already_sealed_into_a_chunk_does_not_duplicate() {
+    let (_dir, storage) = open_tmp();
+    let batch: Vec<LogRow> = (0..512)
+        .map(|index| log_row(index, 9, &format!("record {index}")))
+        .collect();
+
+    // First write seals the whole batch into a chunk; the replay arrives
+    // with an empty tail and must merge-dedup against that chunk.
+    storage.write_logs("n1", batch.clone()).unwrap();
+    storage.write_logs("n1", batch.clone()).unwrap();
+    storage.flush().unwrap();
+
+    let rows = storage.query_logs("n1", 0, 1_000, 0, "", 2_000).unwrap();
+    assert_eq!(rows.len(), 512);
+}
+
 #[test]
 fn query_logs_returns_newest_first_and_honors_limit() {
     let (_dir, storage) = open_tmp();

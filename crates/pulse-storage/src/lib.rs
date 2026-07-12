@@ -99,6 +99,9 @@ pub trait Storage: Send + Sync + 'static {
         matchers: &Labels,
     ) -> Result<Vec<(SeriesKey, SeriesType)>, StorageError>;
     /// Append log records to one node's tail, sealing full chunks.
+    ///
+    /// Delivery is at-least-once (agent WAL replay), so implementations must
+    /// collapse rows identical in every field to a single stored record.
     fn write_logs(&self, node_id: &str, rows: Vec<LogRow>) -> Result<(), StorageError>;
     /// Query matching log records newest-first.
     fn query_logs(
