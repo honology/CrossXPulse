@@ -6,8 +6,10 @@
 # the builder stage needs a C toolchain; the runtime stage needs libgcc.
 
 FROM rust:1-slim-bookworm AS builder
+# git + ca-certificates: the relay client is a cargo git dependency fetched
+# from the public CrossXAgent repo during the build.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        pkg-config cmake clang perl make ca-certificates \
+        pkg-config cmake clang perl make git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .

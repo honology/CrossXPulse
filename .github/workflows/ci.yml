@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: build · test · clippy · fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # aws-lc-sys (rustls), zstd-sys, and libsqlite3-sys (bundled) compile
+      # C/C++ from source. The relay client is pulled as a git dependency from
+      # the public CrossXAgent repo, so no sibling checkout is needed.
+      - name: Install C build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake clang build-essential pkg-config
+
+      - name: Rust toolchain + components
+        run: rustup component add clippy rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
