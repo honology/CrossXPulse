@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# TODO(spec section 3): switch to a git dep (github.com/honology/CrossXAgent)
-# once that repo is published. The local path uses the lowercase checkout dir.
-crossx_relay = { package = "crossx-relay-rs", path = "../../../crossx-agent/crates/crossx-relay-rs" }
+# Relay client lib from the published CrossXAgent repo (spec section 3). Cargo
+# resolves the crossx-relay-rs package inside that workspace; Cargo.lock pins
+# the exact commit for reproducible builds and self-contained CI/Docker.
+crossx_relay = { package = "crossx-relay-rs", git = "https://github.com/honology/CrossXAgent", branch = "main" }
 pulse-model = { workspace = true }
 pulse-storage = { workspace = true }
 pulse-proto = { workspace = true }

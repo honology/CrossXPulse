@@ -370,6 +370,7 @@ dependencies = [
 [[package]]
 name = "crossx-relay-rs"
 version = "0.1.0"
+source = "git+https://github.com/honology/CrossXAgent?branch=main#2c5eca9f652fcb32a42941c4bd6101036533e122"
 dependencies = [
  "base64",
  "ed25519-dalek",
