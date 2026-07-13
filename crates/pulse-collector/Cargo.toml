@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# TODO(spec section 3): switch to git dep once crossx-agent is published.
+# TODO(spec section 3): switch to a git dep (github.com/honology/CrossXAgent)
+# once that repo is published. The local path uses the lowercase checkout dir.
 crossx_relay = { package = "crossx-relay-rs", path = "../../../crossx-agent/crates/crossx-relay-rs" }
 pulse-model = { workspace = true }
 pulse-storage = { workspace = true }
